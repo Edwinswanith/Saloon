@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { apiPost } from '../utils/api'
+import { notifyInvoiceWhatsAppResult } from '../utils/toast'
 import SignaturePad from './SignaturePad'
 import './SignatureSection.css'
 
@@ -124,6 +125,9 @@ export default function SignatureSection({ billId, invoiceData, onFinalized }) {
         return
       }
       onFinalized && onFinalized(result)
+      // Only the fresh finalize response carries whatsapp_invoice; replays and
+      // 409s above never do, so they never toast. Sign and skip share this path.
+      notifyInvoiceWhatsAppResult(result.whatsapp_invoice, `${billId}:${body.idempotency_key}`)
     } catch (e) {
       setError('Network error — your signature has not been lost. Tap Retry once you have a connection.')
     } finally {

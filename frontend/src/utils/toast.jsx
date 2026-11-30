@@ -6,6 +6,11 @@
 
 import toast from 'react-hot-toast'
 import { FaExclamationTriangle, FaInfoCircle } from 'react-icons/fa'
+import {
+  classifyInvoiceWhatsAppResult,
+  INVOICE_WHATSAPP_MESSAGES,
+  INVOICE_WHATSAPP_TOAST_DURATION_MS,
+} from './invoiceWhatsAppStatus'
 
 /**
  * Show success notification
@@ -197,6 +202,41 @@ export const showConfirm = (message, onConfirm, options = {}) => {
       ...options,
     }
   )
+}
+
+// Keys of finalization responses already announced in this page session, so a
+// remount or repeated handler call for the same finalization never re-toasts.
+const announcedInvoiceWhatsApp = new Set()
+
+/**
+ * Show the post-finalization WhatsApp feedback for a signature/skip response.
+ * @param {object|undefined} whatsappInvoice - `whatsapp_invoice` from the response
+ * @param {string} dedupeKey - stable per finalization (bill id + idempotency key)
+ */
+export const notifyInvoiceWhatsAppResult = (whatsappInvoice, dedupeKey) => {
+  const kind = classifyInvoiceWhatsAppResult(whatsappInvoice)
+  if (!kind || !dedupeKey || announcedInvoiceWhatsApp.has(dedupeKey)) return
+  announcedInvoiceWhatsApp.add(dedupeKey)
+
+  // A fixed toast id also makes react-hot-toast replace rather than stack.
+  const options = {
+    id: `invoice-whatsapp-${dedupeKey}`,
+    duration: INVOICE_WHATSAPP_TOAST_DURATION_MS,
+  }
+  const copy = INVOICE_WHATSAPP_MESSAGES[kind]
+  if (kind === 'success') {
+    showSuccess(
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+        <strong style={{ fontSize: '14px' }}>{copy.title}</strong>
+        <span style={{ fontSize: '13px' }}>{copy.message}</span>
+      </div>,
+      options
+    )
+  } else if (kind === 'warning') {
+    showWarning(copy.message, options)
+  } else {
+    showInfo(copy.message, options)
+  }
 }
 
 // Export the base toast for custom use cases
