@@ -613,6 +613,22 @@
     justify-content: center;
   }
 
+  .bulk-consent-action-bar {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .bulk-consent-actions {
+    display: grid;
+    grid-template-columns: 1fr;
+  }
+
+  .bulk-consent-btn {
+    justify-content: center;
+    min-height: 44px;
+    width: 100%;
+  }
+
   .search-section {
     margin-bottom: 16px;
   }
@@ -856,6 +872,63 @@
   margin: 7px 0 0 28px;
 }
 
+.bulk-consent-modal {
+  max-width: 560px;
+}
+
+.bulk-consent-warning {
+  background: #fffbeb;
+  border: 1px solid #fcd34d;
+  border-radius: 8px;
+  color: #92400e;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.5;
+  margin-bottom: 12px;
+  padding: 12px 14px;
+}
+
+.bulk-consent-selection-count {
+  color: var(--gray-600);
+  font-size: 14px;
+  margin: 0 0 18px;
+}
+
+.bulk-consent-confirmation {
+  align-items: flex-start;
+  background: var(--gray-50);
+  border: 1px solid var(--gray-200);
+  border-radius: 8px;
+  color: var(--gray-800);
+  cursor: pointer;
+  display: flex;
+  font-size: 14px;
+  gap: 10px;
+  line-height: 1.45;
+  padding: 12px;
+}
+
+.bulk-consent-confirmation input {
+  accent-color: var(--primary-700);
+  flex: 0 0 auto;
+  height: 18px;
+  margin-top: 1px;
+  width: 18px;
+}
+
+.bulk-consent-modal .form-group small {
+  color: var(--gray-500);
+  display: block;
+  font-size: 11px;
+  margin-top: 5px;
+  text-align: right;
+}
+
+.bulk-consent-modal .btn-save:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
 .modal-actions {
   display: flex;
   gap: 12px;
@@ -971,6 +1044,84 @@
   background: #f5f3ff;
   border-color: #ddd6fe;
   color: #6d28d9;
+}
+
+.bulk-consent-action-bar {
+  align-items: center;
+  background: #f0fdfa;
+  border: 1px solid #99f6e4;
+  border-radius: 8px;
+  display: flex;
+  gap: 16px;
+  justify-content: space-between;
+  margin-bottom: 12px;
+  padding: 12px 16px;
+}
+
+.bulk-consent-action-bar > div:first-child {
+  display: grid;
+  gap: 3px;
+}
+
+.bulk-consent-action-bar strong {
+  color: #115e59;
+  font-size: 14px;
+}
+
+.bulk-consent-action-bar span {
+  color: #475569;
+  font-size: 12px;
+}
+
+.bulk-consent-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.bulk-consent-btn {
+  align-items: center;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  cursor: pointer;
+  display: inline-flex;
+  font-size: 13px;
+  font-weight: 700;
+  gap: 7px;
+  min-height: 36px;
+  padding: 8px 12px;
+}
+
+.bulk-consent-btn.grant {
+  background: #0f766e;
+  color: white;
+}
+
+.bulk-consent-btn.revoke {
+  background: white;
+  border-color: #ef4444;
+  color: #b91c1c;
+}
+
+.bulk-consent-restricted {
+  color: #b45309 !important;
+  font-weight: 700;
+}
+
+.customer-select-column {
+  text-align: center !important;
+  width: 48px;
+}
+
+.customer-select-column input {
+  accent-color: var(--primary-700);
+  cursor: pointer;
+  height: 17px;
+  width: 17px;
+}
+
+.bulk-selected-row {
+  background: #f0fdfa !important;
 }
 
 .merge-selected-row {

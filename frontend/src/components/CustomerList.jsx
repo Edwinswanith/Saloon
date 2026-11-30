@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react'
-import { FaClipboard, FaEdit, FaTrash, FaTimes } from 'react-icons/fa'
+import { FaBan, FaCheckSquare, FaClipboard, FaEdit, FaTrash, FaTimes } from 'react-icons/fa'
 import './CustomerList.css'
 import { API_BASE_URL } from '../config'
 import { useAuth } from '../contexts/AuthContext'
@@ -41,6 +41,14 @@ const CUSTOMER_SEGMENT_OPTIONS = [
   { value: 'top_visits', label: 'Top Visit Customers' },
   { value: 'inactive_60', label: 'Inactive 60+ Days' },
 ]
+const WHATSAPP_CONSENT_SOURCE_OPTIONS = [
+  { value: 'in_store_verbal', label: 'In-store verbal consent' },
+  { value: 'written_form', label: 'Written consent form' },
+  { value: 'website_form', label: 'Website form' },
+  { value: 'whatsapp_opt_in', label: 'WhatsApp opt-in' },
+  { value: 'historical_documented_consent', label: 'Historical documented consent' },
+  { value: 'other', label: 'Other documented source' },
+]
 
 const CustomerList = () => {
   const { currentBranch, user } = useAuth()
@@ -62,6 +70,15 @@ const CustomerList = () => {
   const [mergePreview, setMergePreview] = useState(null)
   const [showMergePreviewModal, setShowMergePreviewModal] = useState(false)
   const [mergeLoading, setMergeLoading] = useState(false)
+  const [selectedCustomerIds, setSelectedCustomerIds] = useState(new Set())
+  const [showBulkConsentModal, setShowBulkConsentModal] = useState(false)
+  const [bulkConsentValue, setBulkConsentValue] = useState(true)
+  const [bulkConsentSaving, setBulkConsentSaving] = useState(false)
+  const [bulkConsentForm, setBulkConsentForm] = useState({
+    source: '',
+    note: '',
+    confirmed: false,
+  })
   const [filters, setFilters] = useState({
     source: '',
     gender: '',
@@ -84,6 +101,10 @@ const CustomerList = () => {
   useEffect(() => {
     fetchCustomers()
   }, [currentPage, searchQuery, currentBranch, filters])
+
+  useEffect(() => {
+    setSelectedCustomerIds(new Set())
+  }, [currentBranch])
 
   // Listen for branch changes
   useEffect(() => {
@@ -156,6 +177,64 @@ const CustomerList = () => {
   const handleSearch = (e) => {
     setSearchQuery(e.target.value)
     setCurrentPage(1) // Reset to first page on search
+  }
+
+  const canManageWhatsappConsent = user?.role === 'owner' || user?.role === 'manager'
+  const visibleCustomerIds = customers.map(customer => customer.id)
+  const allVisibleCustomersSelected = visibleCustomerIds.length > 0
+    && visibleCustomerIds.every(customerId => selectedCustomerIds.has(customerId))
+
+  const toggleBulkCustomer = (customerId) => {
+    setSelectedCustomerIds(current => {
+      const next = new Set(current)
+      if (next.has(customerId)) next.delete(customerId)
+      else next.add(customerId)
+      return next
+    })
+  }
+
+  const toggleVisibleCustomers = () => {
+    setSelectedCustomerIds(current => {
+      const next = new Set(current)
+      visibleCustomerIds.forEach(customerId => {
+        if (allVisibleCustomersSelected) next.delete(customerId)
+        else next.add(customerId)
+      })
+      return next
+    })
+  }
+
+  const openBulkConsentModal = (consent) => {
+    if (!canManageWhatsappConsent || selectedCustomerIds.size === 0) return
+    setBulkConsentValue(consent)
+    setBulkConsentForm({ source: '', note: '', confirmed: false })
+    setShowBulkConsentModal(true)
+  }
+
+  const submitBulkConsent = async () => {
+    if (!bulkConsentForm.confirmed || !bulkConsentForm.source) return
+    setBulkConsentSaving(true)
+    try {
+      const response = await apiPost('/api/customers/whatsapp-consent/bulk', {
+        customer_ids: Array.from(selectedCustomerIds),
+        consent: bulkConsentValue,
+        source: bulkConsentForm.source,
+        note: bulkConsentForm.note.trim(),
+        confirmed: true,
+      })
+      const data = await response.json().catch(() => ({}))
+      if (!response.ok) throw new Error(data.error || 'WhatsApp consent could not be updated.')
+      showSuccess(
+        `${data.updated_count || 0} updated, ${data.skipped_count || 0} skipped, ${data.failed_count || 0} failed.`
+      )
+      setShowBulkConsentModal(false)
+      setSelectedCustomerIds(new Set())
+      await fetchCustomers()
+    } catch (error) {
+      showError(error.message || 'WhatsApp consent could not be updated.')
+    } finally {
+      setBulkConsentSaving(false)
+    }
   }
 
   const copyReferralCode = (code) => {
@@ -547,6 +626,7 @@ const CustomerList = () => {
                 onClick={() => {
                   setMergeMode(!mergeMode)
                   setSelectedForMerge([])
+                  setSelectedCustomerIds(new Set())
                 }}
               >
                 {mergeMode ? 'Cancel Merge' : 'Merge Customers'}
@@ -569,6 +649,35 @@ const CustomerList = () => {
             </div>
           )}
 
+          {!mergeMode && selectedCustomerIds.size > 0 && (
+            <div className="bulk-consent-action-bar">
+              <div>
+                <strong>{selectedCustomerIds.size} selected</strong>
+                <span>Consent changes apply only to the currently selected branch.</span>
+              </div>
+              {canManageWhatsappConsent ? (
+                <div className="bulk-consent-actions">
+                  <button
+                    type="button"
+                    className="bulk-consent-btn grant"
+                    onClick={() => openBulkConsentModal(true)}
+                  >
+                    <FaCheckSquare /> Mark WhatsApp Consent
+                  </button>
+                  <button
+                    type="button"
+                    className="bulk-consent-btn revoke"
+                    onClick={() => openBulkConsentModal(false)}
+                  >
+                    <FaBan /> Revoke Consent
+                  </button>
+                </div>
+              ) : (
+                <span className="bulk-consent-restricted">Manager or owner approval is required.</span>
+              )}
+            </div>
+          )}
+
           {/* Search Bar */}
           <div className="search-section">
             <input
@@ -585,7 +694,16 @@ const CustomerList = () => {
             <table className="customer-table">
               <thead>
                 <tr>
-                  {mergeMode && <th style={{width: '40px'}}>Select</th>}
+                  <th className="customer-select-column">
+                    {mergeMode ? 'Select' : (
+                      <input
+                        type="checkbox"
+                        checked={allVisibleCustomersSelected}
+                        onChange={toggleVisibleCustomers}
+                        aria-label="Select all customers on this page"
+                      />
+                    )}
+                  </th>
                   <th>No.</th>
                   <th>Mobile</th>
                   <th>First Name</th>
@@ -604,13 +722,13 @@ const CustomerList = () => {
               <tbody>
                 {loading ? (
                   <tr>
-                    <td colSpan={mergeMode ? 14 : 13} style={{ padding: 0, border: 'none' }}>
-                      <TableSkeleton rows={10} columns={mergeMode ? 14 : 13} />
+                    <td colSpan={14} style={{ padding: 0, border: 'none' }}>
+                      <TableSkeleton rows={10} columns={14} />
                     </td>
                   </tr>
                 ) : customers.length === 0 ? (
                   <tr>
-                    <td colSpan={mergeMode ? 14 : 13} style={{ padding: 0, border: 'none' }}>
+                    <td colSpan={14} style={{ padding: 0, border: 'none' }}>
                       {searchQuery ? (
                         <EmptySearch searchQuery={searchQuery} message="Try adjusting your search query." />
                       ) : (
@@ -620,17 +738,27 @@ const CustomerList = () => {
                   </tr>
                 ) : (
                   customers.map((customer, index) => (
-                    <tr key={customer.id} className={selectedForMerge.includes(customer.id) ? 'merge-selected-row' : ''}>
-                      {mergeMode && (
-                        <td>
+                    <tr
+                      key={customer.id}
+                      className={`${selectedForMerge.includes(customer.id) ? 'merge-selected-row' : ''} ${selectedCustomerIds.has(customer.id) ? 'bulk-selected-row' : ''}`.trim()}
+                    >
+                      <td className="customer-select-column">
+                        {mergeMode ? (
                           <input
                             type="checkbox"
                             checked={selectedForMerge.includes(customer.id)}
                             disabled={selectedForMerge.length >= 2 && !selectedForMerge.includes(customer.id)}
                             onChange={() => handleMergeToggle(customer.id)}
                           />
-                        </td>
-                      )}
+                        ) : (
+                          <input
+                            type="checkbox"
+                            checked={selectedCustomerIds.has(customer.id)}
+                            onChange={() => toggleBulkCustomer(customer.id)}
+                            aria-label={`Select ${customer.firstName || 'customer'}`}
+                          />
+                        )}
+                      </td>
                       <td>{(currentPage - 1) * 10 + index + 1}</td>
                       <td>+91 {customer.mobile}</td>
                       <td>{customer.firstName}</td>
@@ -729,6 +857,95 @@ const CustomerList = () => {
           </div>
         </div>
       </div>
+
+      {showBulkConsentModal && (
+        <div className="modal-overlay" onClick={() => !bulkConsentSaving && setShowBulkConsentModal(false)}>
+          <div className="modal-content bulk-consent-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="std-modal-header">
+              <h2>{bulkConsentValue ? 'Mark WhatsApp Consent' : 'Revoke WhatsApp Consent'}</h2>
+              <button
+                type="button"
+                className="modal-close-btn"
+                onClick={() => setShowBulkConsentModal(false)}
+                disabled={bulkConsentSaving}
+                aria-label="Close"
+              >
+                <FaTimes />
+              </button>
+            </div>
+
+            <div className="bulk-consent-warning">
+              Only mark customers who have explicitly agreed to receive WhatsApp messages from Priyanka Nature Cure.
+            </div>
+            <p className="bulk-consent-selection-count">
+              This change will be requested for <strong>{selectedCustomerIds.size}</strong> selected customers.
+            </p>
+
+            <div className="form-group">
+              <label>Consent source *</label>
+              <CompactSelect
+                className="form-select"
+                value={bulkConsentForm.source}
+                onChange={(value) => setBulkConsentForm(current => ({ ...current, source: value }))}
+                options={WHATSAPP_CONSENT_SOURCE_OPTIONS}
+                placeholder="Select documented source"
+              />
+            </div>
+
+            <div className="form-group">
+              <label>Audit note (Optional)</label>
+              <textarea
+                value={bulkConsentForm.note}
+                maxLength={500}
+                rows={3}
+                onChange={(event) => setBulkConsentForm(current => ({
+                  ...current,
+                  note: event.target.value,
+                }))}
+                placeholder="Add where or when this consent was confirmed"
+              />
+              <small>{bulkConsentForm.note.length}/500</small>
+            </div>
+
+            <label className="bulk-consent-confirmation">
+              <input
+                type="checkbox"
+                checked={bulkConsentForm.confirmed}
+                onChange={(event) => setBulkConsentForm(current => ({
+                  ...current,
+                  confirmed: event.target.checked,
+                }))}
+              />
+              <span>
+                {bulkConsentValue
+                  ? 'I confirm each selected customer explicitly agreed to receive WhatsApp messages.'
+                  : 'I confirm each selected customer has withdrawn or no longer has WhatsApp consent.'}
+              </span>
+            </label>
+
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="btn-cancel"
+                onClick={() => setShowBulkConsentModal(false)}
+                disabled={bulkConsentSaving}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn-save"
+                onClick={submitBulkConsent}
+                disabled={bulkConsentSaving || !bulkConsentForm.confirmed || !bulkConsentForm.source}
+              >
+                {bulkConsentSaving
+                  ? 'Saving...'
+                  : bulkConsentValue ? 'Confirm Consent' : 'Confirm Revocation'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Add/Edit Customer Modal */}
       {showCustomerModal && (

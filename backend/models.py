@@ -79,6 +79,30 @@ class Customer(Document):
     merged_at = DateTimeField()
 
 
+class CustomerWhatsAppConsentAudit(Document):
+    """Append-only record of an explicit WhatsApp consent state change."""
+    meta = {
+        'collection': 'customer_whatsapp_consent_audits',
+        'indexes': [
+            {'fields': ['customer', '-created_at']},
+            {'fields': ['branch', '-created_at']},
+            {'fields': ['changed_by_user_id', '-created_at']},
+        ],
+    }
+
+    customer = ReferenceField('Customer', required=True)
+    customer_id = StringField(required=True, max_length=24)
+    branch = ReferenceField('Branch', required=True)
+    previous_consent = BooleanField(required=True)
+    new_consent = BooleanField(required=True)
+    source = StringField(required=True, max_length=50)
+    changed_by_user_id = StringField(required=True, max_length=64)
+    changed_by_name = StringField(max_length=200)
+    changed_by_role = StringField(required=True, max_length=20)
+    note = StringField(max_length=500)
+    created_at = DateTimeField(default=datetime.utcnow)
+
+
 class CustomerMergeLog(Document):
     meta = {'collection': 'customer_merge_logs'}
     primary_customer = ReferenceField('Customer', required=True)
@@ -1084,7 +1108,9 @@ class OfferCampaign(Document):
     paused_at = DateTimeField()
     worker_lease_id = StringField(max_length=36)
     worker_lease_expires_at = DateTimeField()
-    status = StringField(default='pending')  # pending, queued, processing, paused, in_progress, delivered, read, failed
+    # completed means every eligible recipient has a resolved Meta send attempt;
+    # delivery/read webhooks may still advance the campaign afterward.
+    status = StringField(default='pending')  # pending, queued, processing, paused, in_progress, completed, attention_required, delivered, read, failed
     created_by_id = StringField(max_length=64)
     created_by_name = StringField()
     created_at = DateTimeField(default=datetime.utcnow)

@@ -1044,6 +1044,11 @@ def get_campaigns(current_user=None):
         
         result = []
         for campaign in campaigns:
+            if (
+                campaign.status == 'in_progress'
+                and campaign.template_name == CAMPAIGN_TEMPLATE_NAME
+            ):
+                refresh_campaign_aggregates(campaign)
             result.append({
                 'id': str(campaign.id),
                 'name': campaign.name or 'Untitled Campaign',

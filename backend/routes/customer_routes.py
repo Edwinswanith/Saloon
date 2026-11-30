@@ -1,5 +1,12 @@
 from flask import Blueprint, request, jsonify
-from models import Customer, Bill, Membership, ReferralProgramSettings, Referral
+from models import (
+    Customer,
+    CustomerWhatsAppConsentAudit,
+    Bill,
+    Membership,
+    ReferralProgramSettings,
+    Referral,
+)
 from datetime import datetime, timedelta
 from mongoengine import Q
 from mongoengine.errors import NotUniqueError
@@ -15,6 +22,15 @@ import random
 import string
 
 customer_bp = Blueprint('customers', __name__)
+
+WHATSAPP_CONSENT_SOURCES = {
+    'in_store_verbal',
+    'written_form',
+    'website_form',
+    'whatsapp_opt_in',
+    'historical_documented_consent',
+    'other',
+}
 
 @customer_bp.before_request
 def handle_preflight():
@@ -56,6 +72,54 @@ def _customer_consent_response(customer):
             if customer.whatsapp_consent_revoked_at else None
         ),
     }
+
+
+def _apply_bulk_whatsapp_consent(customer, consent, source, note, current_user, now):
+    previous_consent = customer.whatsapp_consent is True
+    if previous_consent == consent:
+        return False
+
+    original = {
+        'whatsapp_consent': customer.whatsapp_consent,
+        'whatsapp_consent_at': customer.whatsapp_consent_at,
+        'whatsapp_consent_source': customer.whatsapp_consent_source,
+        'whatsapp_consent_revoked_at': customer.whatsapp_consent_revoked_at,
+        'updated_at': customer.updated_at,
+    }
+
+    customer.whatsapp_consent = consent
+    if consent:
+        customer.whatsapp_consent_at = now
+        customer.whatsapp_consent_source = source
+        customer.whatsapp_consent_revoked_at = None
+    else:
+        customer.whatsapp_consent_revoked_at = now
+    customer.updated_at = now
+
+    try:
+        customer.save()
+        CustomerWhatsAppConsentAudit(
+            customer=customer,
+            customer_id=str(customer.id),
+            branch=customer.branch,
+            previous_consent=previous_consent,
+            new_consent=consent,
+            source=source,
+            changed_by_user_id=str(current_user.get('user_id', '')),
+            changed_by_name=str(current_user.get('name', ''))[:200],
+            changed_by_role=str(current_user.get('role', '')),
+            note=note,
+            created_at=now,
+        ).save()
+    except Exception:
+        for field, value in original.items():
+            setattr(customer, field, value)
+        try:
+            customer.save()
+        except Exception:
+            pass
+        raise
+    return True
 
 
 def _visit_range_start(value):
@@ -724,6 +788,96 @@ def create_customer(current_user=None):
         response = jsonify({'error': str(e)})
         response.headers.add('Access-Control-Allow-Origin', '*')
         return response, 500
+
+
+@customer_bp.route('/whatsapp-consent/bulk', methods=['POST'])
+@require_role('manager', 'owner')
+def bulk_update_whatsapp_consent(current_user=None):
+    """Apply an explicitly confirmed consent change within one selected branch."""
+    data = request.get_json(silent=True) or {}
+    customer_ids = data.get('customer_ids')
+    consent = data.get('consent')
+    source = str(data.get('source') or '').strip()
+    note = data.get('note', '')
+
+    if not isinstance(customer_ids, list) or not customer_ids:
+        return jsonify({'error': 'customer_ids must be a non-empty array.'}), 400
+    if type(consent) is not bool:
+        return jsonify({'error': 'consent must be true or false.'}), 400
+    if data.get('confirmed') is not True:
+        return jsonify({'error': 'Explicit confirmation is required.'}), 400
+    if source not in WHATSAPP_CONSENT_SOURCES:
+        return jsonify({'error': 'Select a valid consent source.'}), 400
+    if not isinstance(note, str):
+        return jsonify({'error': 'note must be text.'}), 400
+    note = note.strip()
+    if len(note) > 500:
+        return jsonify({'error': 'note must be 500 characters or fewer.'}), 400
+
+    branch = get_selected_branch(request, current_user)
+    if not branch:
+        return jsonify({
+            'error': 'Select one branch before changing WhatsApp consent.'
+        }), 400
+
+    requested_count = len(customer_ids)
+    unique_ids = []
+    seen_ids = set()
+    invalid_id_count = 0
+    duplicate_id_count = 0
+    for raw_id in customer_ids:
+        customer_id = str(raw_id or '').strip()
+        if customer_id in seen_ids:
+            duplicate_id_count += 1
+            continue
+        seen_ids.add(customer_id)
+        if not ObjectId.is_valid(customer_id):
+            invalid_id_count += 1
+            continue
+        unique_ids.append(customer_id)
+
+    query = Customer.objects(id__in=unique_ids, merged_into=None)
+    customers = list(apply_branch_scope(query, branch, current_user))
+    customers_by_id = {str(customer.id): customer for customer in customers}
+    not_found_or_out_of_scope_count = sum(
+        1 for customer_id in unique_ids if customer_id not in customers_by_id
+    )
+
+    now = datetime.utcnow()
+    updated_count = 0
+    already_in_state_count = 0
+    update_failed_count = 0
+    for customer_id in unique_ids:
+        customer = customers_by_id.get(customer_id)
+        if not customer:
+            continue
+        try:
+            if _apply_bulk_whatsapp_consent(
+                customer, consent, source, note, current_user, now
+            ):
+                updated_count += 1
+            else:
+                already_in_state_count += 1
+        except Exception:
+            update_failed_count += 1
+
+    skipped_count = duplicate_id_count + already_in_state_count
+    failed_count = (
+        invalid_id_count
+        + not_found_or_out_of_scope_count
+        + update_failed_count
+    )
+    return jsonify({
+        'requested_count': requested_count,
+        'updated_count': updated_count,
+        'skipped_count': skipped_count,
+        'failed_count': failed_count,
+        'invalid_id_count': invalid_id_count,
+        'not_found_or_out_of_scope_count': not_found_or_out_of_scope_count,
+        'update_failed_count': update_failed_count,
+        'consent': consent,
+        'source': source,
+    }), 200
 
 
 @customer_bp.route('/bulk', methods=['POST'])

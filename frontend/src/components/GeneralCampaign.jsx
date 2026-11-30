@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { FaCheck, FaImage, FaPaperPlane, FaTimes, FaUsers } from 'react-icons/fa';
+import { FaCheck, FaImage, FaPaperPlane, FaSearch, FaTimes, FaUsers } from 'react-icons/fa';
 import { apiGet } from '../utils/api';
 import {
   MAX_CAMPAIGN_IMAGE_BYTES,
@@ -31,6 +31,7 @@ const GeneralCampaign = ({ onCampaignSent }) => {
   const [imageFile, setImageFile] = useState(null);
   const [imagePreview, setImagePreview] = useState('');
   const [filterType, setFilterType] = useState('all');
+  const [customerSearch, setCustomerSearch] = useState('');
   const [customers, setCustomers] = useState([]);
   const [selectedCustomers, setSelectedCustomers] = useState(new Set());
   const [loadingCustomers, setLoadingCustomers] = useState(false);
@@ -48,9 +49,7 @@ const GeneralCampaign = ({ onCampaignSent }) => {
         if (!response.ok) throw new Error(data.error || 'Failed to fetch customers');
         const nextCustomers = data.customers || [];
         setCustomers(nextCustomers);
-        setSelectedCustomers(new Set(
-          nextCustomers.filter(customer => customer.whatsapp_consent === true).map(customer => customer.id)
-        ));
+        setSelectedCustomers(new Set());
       } catch (error) {
         console.error('Error fetching customers:', error);
         showError(error.message || 'Failed to load customers');
@@ -95,7 +94,16 @@ const GeneralCampaign = ({ onCampaignSent }) => {
     });
   };
 
-  const consentedCustomerIds = customers
+  const normalizedCustomerSearch = customerSearch.trim().toLowerCase();
+  const customerSearchDigits = customerSearch.replace(/\D/g, '');
+  const visibleCustomers = customers.filter(customer => {
+    if (!normalizedCustomerSearch) return true;
+    const name = String(customer.name || '').toLowerCase();
+    const mobile = String(customer.mobile || '').replace(/\D/g, '');
+    return name.includes(normalizedCustomerSearch)
+      || Boolean(customerSearchDigits && mobile.includes(customerSearchDigits));
+  });
+  const consentedCustomerIds = visibleCustomers
     .filter(customer => customer.whatsapp_consent === true)
     .map(customer => customer.id);
   const allConsentedSelected = consentedCustomerIds.length > 0
@@ -216,19 +224,34 @@ const GeneralCampaign = ({ onCampaignSent }) => {
 
       <div className="campaign-section">
         <h2>Target Customers</h2>
-        <div className="filter-section">
-          <label>Filter Customers</label>
-          <CompactSelect
-            value={filterType}
-            onChange={setFilterType}
-            className="filter-select"
-            options={FILTER_TYPE_OPTIONS}
-            placeholder="All Customers"
-          />
+        <div className="campaign-target-tools">
+          <div className="filter-section">
+            <label>Filter Customers</label>
+            <CompactSelect
+              value={filterType}
+              onChange={setFilterType}
+              className="filter-select"
+              options={FILTER_TYPE_OPTIONS}
+              placeholder="All Customers"
+            />
+          </div>
+          <div className="campaign-customer-search">
+            <label htmlFor="general-campaign-customer-search">Search Customer</label>
+            <div className="campaign-search-control">
+              <FaSearch aria-hidden="true" />
+              <input
+                id="general-campaign-customer-search"
+                type="search"
+                value={customerSearch}
+                onChange={event => setCustomerSearch(event.target.value)}
+                placeholder="Name or mobile number"
+              />
+            </div>
+          </div>
         </div>
 
         <div className="customers-summary">
-          <div className="summary-item"><FaUsers /><span>Available: {customers.length}</span></div>
+          <div className="summary-item"><FaUsers /><span>Showing: {visibleCustomers.length} of {customers.length}</span></div>
           <div className="summary-item"><FaCheck /><span>Selected: {selection.selected}</span></div>
           <div className="summary-item"><FaCheck /><span>Consented: {selection.consented}</span></div>
           <div className="summary-item selected"><FaPaperPlane /><span>Eligible: {selection.eligible}</span></div>
@@ -246,7 +269,10 @@ const GeneralCampaign = ({ onCampaignSent }) => {
               </button>
             </div>
             <div className="customers-list">
-              {customers.map(customer => {
+              {visibleCustomers.length === 0 && (
+                <div className="campaign-customer-search-empty">No customer matches this search.</div>
+              )}
+              {visibleCustomers.map(customer => {
                 const phoneValid = Boolean(normalizeCampaignPhone(customer.mobile));
                 return (
                   <div

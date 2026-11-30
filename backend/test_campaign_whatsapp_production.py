@@ -765,33 +765,35 @@ class CampaignWorkerTests(unittest.TestCase):
 
 
 class CampaignProgressTests(unittest.TestCase):
+    class Records:
+        def __init__(self, values):
+            self.values = values
+
+        def filter(self, **query):
+            exact = query.get('status')
+            accepted = query.get('status__in')
+            if exact is not None:
+                return self.__class__([value for value in self.values if value == exact])
+            return self.__class__([value for value in self.values if value in accepted])
+
+        def count(self):
+            return len(self.values)
+
+    def refresh_with_statuses(self, campaign, statuses):
+        with patch.object(
+            campaign_wa,
+            'CampaignWhatsAppRecipient',
+            SimpleNamespace(objects=MagicMock(return_value=self.Records(statuses))),
+        ):
+            campaign_wa.refresh_campaign_aggregates(campaign)
+
     def test_progress_aggregates_count_every_delivery_state(self):
         campaign = FakeCampaign(8)
         statuses = [
             'queued', 'processing', 'accepted', 'sent',
             'delivered', 'read', 'failed', 'unknown',
         ]
-
-        class Records:
-            def __init__(self, values):
-                self.values = values
-
-            def filter(self, **query):
-                exact = query.get('status')
-                accepted = query.get('status__in')
-                if exact is not None:
-                    return Records([value for value in self.values if value == exact])
-                return Records([value for value in self.values if value in accepted])
-
-            def count(self):
-                return len(self.values)
-
-        with patch.object(
-            campaign_wa,
-            'CampaignWhatsAppRecipient',
-            SimpleNamespace(objects=MagicMock(return_value=Records(statuses))),
-        ):
-            campaign_wa.refresh_campaign_aggregates(campaign)
+        self.refresh_with_statuses(campaign, statuses)
 
         self.assertEqual(campaign.queued_count, 1)
         self.assertEqual(campaign.processing_count, 1)
@@ -802,6 +804,32 @@ class CampaignProgressTests(unittest.TestCase):
         self.assertEqual(campaign.failed_count, 1)
         self.assertEqual(campaign.unknown_count, 1)
         self.assertEqual(campaign.status, 'queued')
+
+    def test_queue_drained_after_meta_acceptance_is_completed(self):
+        campaign = FakeCampaign(3)
+
+        self.refresh_with_statuses(campaign, ['accepted', 'sent', 'delivered'])
+
+        self.assertEqual(campaign.queued_count, 0)
+        self.assertEqual(campaign.processing_count, 0)
+        self.assertEqual(campaign.accepted_count, 3)
+        self.assertEqual(campaign.status, 'completed')
+
+    def test_queue_drained_with_partial_failure_needs_attention(self):
+        campaign = FakeCampaign(3)
+
+        self.refresh_with_statuses(campaign, ['accepted', 'sent', 'failed'])
+
+        self.assertEqual(campaign.accepted_count, 2)
+        self.assertEqual(campaign.failed_count, 1)
+        self.assertEqual(campaign.status, 'attention_required')
+
+    def test_incomplete_recipient_persistence_does_not_report_completed(self):
+        campaign = FakeCampaign(3)
+
+        self.refresh_with_statuses(campaign, ['accepted', 'sent'])
+
+        self.assertEqual(campaign.status, 'in_progress')
 
 
 class CampaignFrontendContractTests(unittest.TestCase):
@@ -840,6 +868,9 @@ class CampaignFrontendContractTests(unittest.TestCase):
         self.assertIn('processQueuedCampaignBatch', offer_campaigns)
         self.assertIn('while (!controller.signal.aborted)', offer_campaigns)
         self.assertIn('queued > 0', offer_campaigns)
+        self.assertIn("completed: 'Sending complete'", offer_campaigns)
+        self.assertIn('if (batch.deferred || batch.processed === false)', offer_campaigns)
+        self.assertIn('batch.processed === false', offer_campaigns)
         self.assertIn('Campaign started for', components)
         self.assertNotIn('Campaign sent to', components)
 

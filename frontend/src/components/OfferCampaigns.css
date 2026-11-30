@@ -175,6 +175,66 @@
   margin-bottom: 20px;
 }
 
+.campaign-target-tools {
+  align-items: end;
+  display: grid;
+  gap: 16px;
+  grid-template-columns: minmax(220px, 300px) minmax(240px, 420px);
+  margin-bottom: 20px;
+}
+
+.campaign-target-tools .filter-section {
+  margin-bottom: 0;
+}
+
+.birthday-target-tools {
+  grid-template-columns: minmax(240px, 420px);
+}
+
+.campaign-customer-search label {
+  color: var(--gray-700);
+  display: block;
+  font-weight: 500;
+  margin-bottom: 8px;
+}
+
+.campaign-search-control {
+  align-items: center;
+  border: 1px solid var(--gray-300);
+  border-radius: 6px;
+  display: flex;
+  gap: 9px;
+  min-height: 40px;
+  padding: 0 12px;
+}
+
+.campaign-search-control:focus-within {
+  border-color: var(--primary-600);
+  box-shadow: 0 0 0 3px rgba(13, 148, 136, 0.12);
+}
+
+.campaign-search-control svg {
+  color: var(--gray-500);
+  flex: 0 0 auto;
+}
+
+.campaign-search-control input {
+  background: transparent;
+  border: 0;
+  color: var(--gray-800);
+  flex: 1;
+  font-size: 14px;
+  min-width: 0;
+  outline: 0;
+}
+
+.campaign-customer-search-empty {
+  color: var(--gray-500);
+  font-size: 14px;
+  padding: 24px 16px;
+  text-align: center;
+}
+
 .filter-section label {
   display: block;
   margin-bottom: 8px;
@@ -695,6 +755,15 @@
 }
 
 @media (max-width: 768px) {
+  .campaign-target-tools {
+    align-items: stretch;
+    grid-template-columns: 1fr;
+  }
+
+  .campaign-search-control {
+    min-height: 44px;
+  }
+
   /* Mobile – page & sections */
   .offer-campaigns-page {
     padding: 12px;

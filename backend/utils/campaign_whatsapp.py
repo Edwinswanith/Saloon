@@ -134,6 +134,7 @@ def refresh_campaign_aggregates(campaign):
     failed = records.filter(status='failed').count()
     unknown = records.filter(status='unknown').count()
     eligible = int(getattr(campaign, 'eligible_count', 0) or 0)
+    dispatch_resolved = accepted + failed + unknown
     paused = bool(getattr(campaign, 'pause_reason', '')) and queued > 0
 
     if paused:
@@ -148,6 +149,8 @@ def refresh_campaign_aggregates(campaign):
         campaign_status = 'delivered'
     elif eligible and failed + unknown >= eligible:
         campaign_status = 'failed' if failed >= eligible else 'attention_required'
+    elif eligible and dispatch_resolved >= eligible:
+        campaign_status = 'attention_required' if failed or unknown else 'completed'
     elif eligible:
         campaign_status = 'in_progress'
     else:

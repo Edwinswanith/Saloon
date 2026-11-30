@@ -21,6 +21,40 @@ const CAMPAIGN_TYPE_FILTER_OPTIONS = [
 const ACTIVE_CAMPAIGN_STATUSES = ['queued', 'processing', 'in_progress'];
 const STOP_CAMPAIGN_STATUSES = ['paused', 'completed', 'failed', 'attention_required', 'delivered', 'read'];
 
+const CAMPAIGN_STATUS_LABELS = {
+  pending: 'Pending',
+  queued: 'Queued',
+  processing: 'Sending',
+  in_progress: 'Sending',
+  completed: 'Sending complete',
+  attention_required: 'Completed with issues',
+  delivered: 'Delivered',
+  read: 'Read',
+  failed: 'Failed',
+  paused: 'Paused',
+};
+
+const campaignStatusLabel = status => CAMPAIGN_STATUS_LABELS[status] || status || 'Unknown';
+
+const campaignProgressMessage = campaign => {
+  if (campaign.status === 'completed') {
+    return 'All eligible messages were accepted by Meta. Delivery and read counts update from WhatsApp.';
+  }
+  if (campaign.status === 'attention_required') {
+    return 'Sending finished, but one or more recipients failed or need review.';
+  }
+  if (campaign.status === 'delivered' || campaign.status === 'read') {
+    return 'WhatsApp delivery updates have been received for this campaign.';
+  }
+  if (campaign.status === 'failed') {
+    return 'No eligible message could be completed. Review the failed count before retrying.';
+  }
+  if (campaign.status === 'paused') {
+    return 'Sending is paused safely. Resolve the reason below, then resume the remaining queue.';
+  }
+  return 'Sending continues in controlled server batches and the counts update live.';
+};
+
 const waitFor = (milliseconds, signal) => new Promise(resolve => {
   if (signal.aborted) {
     resolve();
@@ -112,10 +146,12 @@ const OfferCampaigns = () => {
               fetchCampaigns();
               return;
             }
-            await waitFor(batch.deferred ? 60000 : 500, controller.signal);
-            progress = await getCampaignProgress(campaignId, {
-              signal: controller.signal,
-            });
+            if (batch.deferred || batch.processed === false) {
+              await waitFor(batch.deferred ? 60000 : 500, controller.signal);
+              progress = await getCampaignProgress(campaignId, {
+                signal: controller.signal,
+              });
+            }
             continue;
           }
 
@@ -194,12 +230,12 @@ const OfferCampaigns = () => {
             <div className="campaign-progress-header">
               <div>
                 <h2>{activeCampaign.name || 'Campaign Progress'}</h2>
-                <p>
-                  Campaign started. This page continues secure server batches and updates the counts live.
-                </p>
+                <p>{campaignProgressMessage(activeCampaign)}</p>
               </div>
               <div className="campaign-progress-status">
-                <span className={`status-badge ${activeCampaign.status}`}>{activeCampaign.status}</span>
+                <span className={`status-badge ${activeCampaign.status}`}>
+                  {campaignStatusLabel(activeCampaign.status)}
+                </span>
                 {activeCampaign.status === 'paused' && (
                   <button type="button" className="btn-primary" onClick={resumeActiveCampaign}>Resume</button>
                 )}
@@ -285,7 +321,7 @@ const OfferCampaigns = () => {
                       <td>{campaign.unknown_count || 0}</td>
                       <td>
                         <span className={`status-badge ${campaign.status}`}>
-                          {campaign.status}
+                          {campaignStatusLabel(campaign.status)}
                         </span>
                       </td>
                       <td>{new Date(campaign.created_at).toLocaleDateString()}</td>

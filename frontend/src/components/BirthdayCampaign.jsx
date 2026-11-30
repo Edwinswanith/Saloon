@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { FaBirthdayCake, FaCheck, FaImage, FaPaperPlane, FaTimes, FaUsers } from 'react-icons/fa';
+import { FaBirthdayCake, FaCheck, FaImage, FaPaperPlane, FaSearch, FaTimes, FaUsers } from 'react-icons/fa';
 import { apiGet } from '../utils/api';
 import {
   MAX_CAMPAIGN_IMAGE_BYTES,
@@ -23,6 +23,7 @@ const BirthdayCampaign = ({ onCampaignSent }) => {
   const [messageText, setMessageText] = useState('Birthday promotional offer campaign');
   const [imageFile, setImageFile] = useState(null);
   const [imagePreview, setImagePreview] = useState('');
+  const [customerSearch, setCustomerSearch] = useState('');
   const [customers, setCustomers] = useState([]);
   const [selectedCustomers, setSelectedCustomers] = useState(new Set());
   const [loadingCustomers, setLoadingCustomers] = useState(false);
@@ -42,9 +43,7 @@ const BirthdayCampaign = ({ onCampaignSent }) => {
         if (!response.ok) throw new Error(data.error || 'Failed to fetch birthday customers');
         const nextCustomers = data.customers || [];
         setCustomers(nextCustomers);
-        setSelectedCustomers(new Set(
-          nextCustomers.filter(customer => customer.whatsapp_consent === true).map(customer => customer.id)
-        ));
+        setSelectedCustomers(new Set());
       } catch (error) {
         console.error('Error fetching birthday customers:', error);
         showError(error.message || 'Failed to load birthday customers');
@@ -89,7 +88,16 @@ const BirthdayCampaign = ({ onCampaignSent }) => {
     });
   };
 
-  const consentedCustomerIds = customers
+  const normalizedCustomerSearch = customerSearch.trim().toLowerCase();
+  const customerSearchDigits = customerSearch.replace(/\D/g, '');
+  const visibleCustomers = customers.filter(customer => {
+    if (!normalizedCustomerSearch) return true;
+    const name = String(customer.name || '').toLowerCase();
+    const mobile = String(customer.mobile || '').replace(/\D/g, '');
+    return name.includes(normalizedCustomerSearch)
+      || Boolean(customerSearchDigits && mobile.includes(customerSearchDigits));
+  });
+  const consentedCustomerIds = visibleCustomers
     .filter(customer => customer.whatsapp_consent === true)
     .map(customer => customer.id);
   const allConsentedSelected = consentedCustomerIds.length > 0
@@ -213,8 +221,23 @@ const BirthdayCampaign = ({ onCampaignSent }) => {
 
       <div className="campaign-section">
         <h2>Birthday Customers - {monthName}</h2>
+        <div className="campaign-target-tools birthday-target-tools">
+          <div className="campaign-customer-search">
+            <label htmlFor="birthday-campaign-customer-search">Search Customer</label>
+            <div className="campaign-search-control">
+              <FaSearch aria-hidden="true" />
+              <input
+                id="birthday-campaign-customer-search"
+                type="search"
+                value={customerSearch}
+                onChange={event => setCustomerSearch(event.target.value)}
+                placeholder="Name or mobile number"
+              />
+            </div>
+          </div>
+        </div>
         <div className="customers-summary">
-          <div className="summary-item"><FaUsers /><span>Available: {customers.length}</span></div>
+          <div className="summary-item"><FaUsers /><span>Showing: {visibleCustomers.length} of {customers.length}</span></div>
           <div className="summary-item"><FaCheck /><span>Selected: {selection.selected}</span></div>
           <div className="summary-item"><FaCheck /><span>Consented: {selection.consented}</span></div>
           <div className="summary-item selected"><FaPaperPlane /><span>Eligible: {selection.eligible}</span></div>
@@ -234,7 +257,10 @@ const BirthdayCampaign = ({ onCampaignSent }) => {
               </button>
             </div>
             <div className="customers-list">
-              {customers.map(customer => {
+              {visibleCustomers.length === 0 && (
+                <div className="campaign-customer-search-empty">No customer matches this search.</div>
+              )}
+              {visibleCustomers.map(customer => {
                 const phoneValid = Boolean(normalizeCampaignPhone(customer.mobile));
                 return (
                   <div
