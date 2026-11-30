@@ -196,6 +196,7 @@ class ProductionWhatsAppTests(unittest.TestCase):
                 'quality_rating': 'GREEN',
                 'status': 'CONNECTED',
             })
+
         if resource == SALON_PRODUCTION_WABA_ID:
             return FakeResponse(200, {
                 'id': resource,
@@ -212,6 +213,19 @@ class ProductionWhatsAppTests(unittest.TestCase):
         if resource == 'messages' and method == 'POST':
             return FakeResponse(200, {'messages': [{'id': 'wamid.synthetic.accepted'}]})
         raise AssertionError(f'Unexpected mocked Meta resource: {resource}')
+
+    def test_production_media_scope_uses_selected_branch(self):
+        branch = object()
+        current_user = {'role': 'owner', 'user_id': OWNER_ID}
+        with self.client.application.test_request_context('/'), patch.object(
+            routes, 'get_selected_branch', return_value=branch
+        ) as selected_branch:
+            tenant_id, media_branch, owner_id = routes._media_scope(current_user)
+
+        self.assertEqual(tenant_id, f'production:{SALON_PRODUCTION_WABA_ID}')
+        self.assertIs(media_branch, branch)
+        self.assertEqual(owner_id, OWNER_ID)
+        selected_branch.assert_called_once()
 
     @staticmethod
     def controlled_payload(recipient_id='owner-test'):

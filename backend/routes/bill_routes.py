@@ -2408,7 +2408,7 @@ def get_bill_signature(id, current_user=None):
     mutating anything. Used when reopening a bill — renders read-only instead
     of a blank pad if already finalized."""
     try:
-        bill = Bill.objects.get(id=id)
+        bill = _get_scoped_invoice_bill(id, current_user)
         invoice = Invoice.objects(bill=bill.id).first()
         if not invoice:
             return jsonify({'error': 'Invoice not found for this bill'}), 404
@@ -2440,7 +2440,7 @@ def submit_bill_signature(id, current_user=None):
     rationale — this mirrors the atomic-conditional-update pattern already
     used in discount_approval_routes.py's approve_with_code."""
     try:
-        bill = Bill.objects.get(id=id)
+        bill = _get_scoped_invoice_bill(id, current_user)
         data = request.get_json() or {}
 
         action = data.get('action')
@@ -2605,6 +2605,17 @@ def _finalize_result_with_whatsapp(invoice, bill):
     if whatsapp_result is not None:
         result['whatsapp_invoice'] = whatsapp_result
     return result
+
+
+def _get_scoped_invoice_bill(bill_id, current_user):
+    """Load an authenticated invoice bill within the selected branch scope."""
+    branch = get_selected_branch(request, current_user)
+    bill = apply_branch_scope(
+        Bill.objects(id=bill_id), branch, current_user
+    ).first()
+    if not bill:
+        raise Bill.DoesNotExist
+    return bill
 
 
 @bill_bp.route('/bills/<id>', methods=['PUT'])
@@ -2782,7 +2793,7 @@ def get_bill_stats():
 def get_invoice_data(bill_id, current_user=None):
     """Get complete invoice data for a bill - OPTIMIZED with batch fetching"""
     try:
-        bill = Bill.objects.get(id=bill_id)
+        bill = _get_scoped_invoice_bill(bill_id, current_user)
         invoice_data = _build_invoice_data(bill)
         return jsonify(invoice_data)
     except Bill.DoesNotExist:
@@ -2797,7 +2808,7 @@ def get_invoice_html(bill_id, current_user=None):
     """Get invoice as rendered HTML for viewing - OPTIMIZED with batch fetching"""
     try:
         from services.invoice_pdf_service import render_invoice_html
-        bill = Bill.objects.get(id=bill_id)
+        bill = _get_scoped_invoice_bill(bill_id, current_user)
         invoice_data = _build_invoice_data(bill)
         html_content = render_invoice_html(
             invoice_data,
@@ -2818,7 +2829,7 @@ def download_invoice_pdf(bill_id, current_user=None):
     try:
         from services.invoice_pdf_service import generate_invoice_pdf
 
-        bill = Bill.objects.get(id=bill_id)
+        bill = _get_scoped_invoice_bill(bill_id, current_user)
         invoice = Invoice.objects(bill=bill.id).first()
         if reject_if_not_finalized(invoice):
             return jsonify({'error': 'invoice_not_finalized'}), 409
@@ -2867,7 +2878,7 @@ def download_invoice_pdf(bill_id, current_user=None):
 def generate_share_link(bill_id, current_user=None):
     """Generate a short shareable link for an invoice"""
     try:
-        bill = Bill.objects.get(id=bill_id)
+        bill = _get_scoped_invoice_bill(bill_id, current_user)
 
         # Find invoice for this bill
         invoice = Invoice.objects(bill=bill).first()
@@ -2910,7 +2921,7 @@ def resend_invoice_whatsapp(bill_id, current_user=None):
     if not re.fullmatch(r'[A-Za-z0-9._:-]{8,96}', idempotency_key):
         return jsonify({'error': 'A valid idempotency key is required.'}), 400
     try:
-        bill = Bill.objects.get(id=bill_id)
+        bill = _get_scoped_invoice_bill(bill_id, current_user)
         invoice = Invoice.objects(bill=bill).first()
         if not invoice:
             return jsonify({'error': 'Invoice not found for this bill'}), 404

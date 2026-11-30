@@ -28,7 +28,7 @@ from services.r2_media_service import (
 )
 from utils.env_config import RuntimeConfigurationError, get_app_runtime
 from utils.whatsapp_auth import require_whatsapp_owner
-from utils.branch_filter import get_demo_branch
+from utils.branch_filter import get_demo_branch, get_selected_branch
 from utils.image_validation import (
     MAX_IMAGE_BYTES,
     ImageValidationError,
@@ -220,7 +220,12 @@ def _message_dict(message):
 
 def _media_scope(current_user):
     if _production_request():
-        return f'production:{SALON_PRODUCTION_WABA_ID}', None, str(current_user['user_id'])
+        branch = get_selected_branch(request, current_user)
+        return (
+            f'production:{SALON_PRODUCTION_WABA_ID}',
+            branch,
+            str(current_user['user_id']),
+        )
     branch = get_demo_branch()
     if not branch:
         raise R2MediaConfigurationError('The isolated demo branch is unavailable.')
@@ -548,11 +553,11 @@ def _store_whatsapp_media_upload(current_user):
 
     return jsonify({'media': _media_asset_dict(asset)}), 201
 
+
 @whatsapp_integration_bp.post('/media')
 @require_whatsapp_owner
 def upload_media(current_user):
     return _store_whatsapp_media_upload(current_user)
-
 
 
 @whatsapp_integration_bp.get('/media')

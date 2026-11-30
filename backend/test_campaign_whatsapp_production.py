@@ -12,6 +12,8 @@ os.environ.setdefault('APP_RUNTIME', 'production')
 os.environ.setdefault('JWT_SECRET', 'synthetic-campaign-test-jwt-secret')
 
 from routes import campaign_routes as routes
+from routes import customer_lifecycle_routes as lifecycle_routes
+from utils import auth as auth_utils
 from utils import campaign_whatsapp as campaign_wa
 from utils.meta_whatsapp_service import (
     MetaWhatsAppError,
@@ -755,6 +757,7 @@ class CampaignWorkerTests(unittest.TestCase):
 
     def test_worker_processes_only_configured_batch_and_reuses_media(self):
         campaign = FakeCampaign(137)
+        campaign.branch = SimpleNamespace(id='000000000000000000000010')
         recipients = [FakeRecipient(index, campaign) for index in range(20)]
         service = self.configured_service()
         media = SimpleNamespace(id=MEDIA_ID, content_type='image/jpeg')
@@ -769,7 +772,9 @@ class CampaignWorkerTests(unittest.TestCase):
             routes, 'claim_campaign', return_value=campaign
         ), patch.object(routes, 'expire_ambiguous_recipient_claims', return_value=0), patch.object(
             routes, 'MetaWhatsAppService', return_value=service
-        ), patch.object(routes, '_find_scoped_media_asset', return_value=media), patch.object(
+        ), patch.object(
+            routes, '_find_scoped_media_asset', return_value=media
+        ) as find_media, patch.object(
             routes, '_read_stored_image', return_value=b'synthetic-image'
         ), patch.object(
             routes, 'claim_queued_recipient', side_effect=recipients
@@ -795,6 +800,11 @@ class CampaignWorkerTests(unittest.TestCase):
             self.assertEqual(send_call.kwargs['media_id'], '1234567890')
             self.assertNotIn('body_parameters', send_call.kwargs)
         service.upload_image.assert_called_once_with(b'synthetic-image', 'image/jpeg')
+        find_media.assert_called_once_with(
+            MEDIA_ID,
+            f'production:{SALON_PRODUCTION_WABA_ID}',
+            campaign.branch,
+        )
         self.assertEqual(campaign.meta_media_id, '1234567890')
         release.assert_called_once_with(campaign)
 
@@ -1185,6 +1195,52 @@ class CampaignDeliveryIssueTests(unittest.TestCase):
             campaign=campaign,
             status__in=['failed', 'unknown'],
         )
+
+
+class LegacyCampaignPathTests(unittest.TestCase):
+    def setUp(self):
+        app = Flask(__name__)
+        app.register_blueprint(routes.campaign_bp, url_prefix='/api/campaigns')
+        app.register_blueprint(
+            lifecycle_routes.customer_lifecycle_bp,
+            url_prefix='/api/customer-lifecycle',
+        )
+        self.client = app.test_client()
+
+    def test_direct_whatsapp_campaign_path_fails_closed_before_database_access(self):
+        with patch.object(
+            auth_utils, 'get_current_user', return_value=OWNER
+        ), patch.object(
+            routes, 'get_selected_branch'
+        ) as selected_branch, patch.object(
+            routes.Customer, 'objects'
+        ) as customer_objects:
+            response = self.client.post('/api/campaigns/send', json={
+                'message_text': 'Synthetic legacy request',
+                'delivery_method': 'direct_whatsapp',
+            })
+
+        self.assertEqual(response.status_code, 410)
+        self.assertEqual(
+            response.get_json()['error_code'],
+            'legacy_campaign_delivery_disabled',
+        )
+        selected_branch.assert_not_called()
+        customer_objects.assert_not_called()
+
+    def test_customer_lifecycle_legacy_sender_fails_closed(self):
+        with patch.object(auth_utils, 'get_current_user', return_value=OWNER):
+            response = self.client.post(
+                '/api/customer-lifecycle/send-whatsapp',
+                json={'customer_ids': ['synthetic'], 'message_text': 'Synthetic'},
+            )
+
+        self.assertEqual(response.status_code, 410)
+        self.assertEqual(
+            response.get_json()['error_code'],
+            'legacy_whatsapp_send_disabled',
+        )
+        self.assertFalse(hasattr(lifecycle_routes, 'send_whatsapp_message'))
 
 
 class CampaignFrontendContractTests(unittest.TestCase):

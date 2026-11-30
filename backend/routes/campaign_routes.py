@@ -340,9 +340,17 @@ def upload_campaign_media(current_user=None):
 @campaign_bp.route('/send', methods=['POST'])
 @require_role('manager', 'owner')
 def send_campaign(current_user=None):
-    """Log a legacy manual campaign or queue a consented Cloud API campaign."""
+    """Queue a consented Cloud API campaign."""
     try:
         data = request.get_json(silent=True) or {}
+        delivery_method = data.get('delivery_method', 'api')
+        if delivery_method == 'direct_whatsapp':
+            return jsonify({
+                'error': 'Legacy direct WhatsApp campaigns are disabled. Use the queued API campaign flow.',
+                'error_code': 'legacy_campaign_delivery_disabled',
+            }), 410
+        if delivery_method != 'api':
+            return jsonify({'error': 'Unsupported campaign delivery method.'}), 400
         if not data.get('message_text'):
             response = jsonify({'error': 'Message text is required'})
             response.headers.add('Access-Control-Allow-Origin', '*')
@@ -351,7 +359,6 @@ def send_campaign(current_user=None):
         branch = get_selected_branch(request, current_user)
         filter_type = data.get('filter_type', 'all')
         customer_ids = data.get('customer_ids', [])
-        delivery_method = data.get('delivery_method', 'api')
         if customer_ids and not isinstance(customer_ids, list):
             return jsonify({'error': 'customer_ids must be an array.'}), 400
 
@@ -373,17 +380,6 @@ def send_campaign(current_user=None):
             customers_query = Customer.objects(id__in=requested_ids, merged_into=None)
             customers = list(apply_branch_scope(customers_query, branch, current_user))
 
-        if delivery_method == 'direct_whatsapp' and not customers:
-            response = jsonify({'error': 'No customers found to send campaign to'})
-            response.headers.add('Access-Control-Allow-Origin', '*')
-            return response, 400
-
-        if delivery_method == 'direct_whatsapp':
-            return _log_direct_campaign(
-                data, current_user, branch, filter_type, customers, requested_ids
-            )
-        if delivery_method != 'api':
-            return jsonify({'error': 'Unsupported campaign delivery method.'}), 400
         return _send_meta_campaign(
             data, current_user, branch, filter_type, customers, requested_ids
         )
@@ -909,7 +905,7 @@ def _process_campaign_batch(campaign_id=None):
         media_asset = _find_scoped_media_asset(
             media_asset_id,
             f'production:{SALON_PRODUCTION_WABA_ID}',
-            None,
+            campaign.branch,
         )
         if not media_asset:
             raise MetaWhatsAppError(

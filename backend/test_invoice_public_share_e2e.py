@@ -282,6 +282,41 @@ class InvoicePublicShareEndToEndTests(unittest.TestCase):
         self.assertEqual(self.client.get('/i/Pending1').status_code, 409)
         self.assertEqual(self.client.get('/i/Pending1/pdf').status_code, 409)
 
+    def test_signed_finalization_triggers_automatic_whatsapp(self):
+        invoice, bill = self._records(1005, finalized=False)
+        with patch.object(
+            auth_utils,
+            'get_current_user',
+            return_value={'role': 'owner', 'user_id': '1'},
+        ), patch.object(
+            bill_routes,
+            'validate_and_normalize_signature',
+            return_value=('data:image/png;base64,c3ludGhldGlj', 'b' * 64),
+        ), patch.object(
+            bill_routes,
+            'try_send_paid_invoice_whatsapp',
+            return_value={'status': 'accepted'},
+        ) as send_invoice:
+            response = self.client.post(
+                f'/api/bills/{bill.id}/signature',
+                json={
+                    'action': 'sign',
+                    'signature_image': 'synthetic-signature',
+                    'signed_by_customer_name': 'Priya K',
+                    'invoice_version': invoice.invoice_version,
+                    'snapshot_hash': invoice.snapshot_hash,
+                    'idempotency_key': 'synthetic-signed-finalization-1005',
+                },
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()['whatsapp_invoice'], {'status': 'accepted'})
+        send_invoice.assert_called_once()
+        invoice.reload()
+        self.assertEqual(invoice.invoice_status, 'finalized')
+        self.assertEqual(invoice.signature_status, 'signed')
+        self.assertEqual(invoice.signed_by_customer_name, 'Priya K')
+
     def test_crm_html_hides_legacy_actions_but_public_keeps_pdf(self):
         invoice, bill = self._records(1003)
         invoice.share_code = 'Public01'
@@ -300,6 +335,56 @@ class InvoicePublicShareEndToEndTests(unittest.TestCase):
         self.assertEqual(public_html.status_code, 200)
         self.assertNotIn(b'Send via WhatsApp', public_html.data)
         self.assertIn(b'Save Invoice as PDF', public_html.data)
+
+    def test_authenticated_invoice_routes_are_selected_branch_scoped(self):
+        invoice, bill = self._records(1004, finalized=False)
+        other_branch = Branch(name='Other E2E Branch', city='Chennai').save()
+        headers = {'X-Branch-Id': str(other_branch.id)}
+        current_user = {'role': 'owner', 'user_id': '1'}
+        signature_payload = {
+            'action': 'skip',
+            'skip_reason': 'Synthetic branch isolation test',
+            'invoice_version': invoice.invoice_version,
+            'snapshot_hash': invoice.snapshot_hash,
+            'idempotency_key': 'branch-isolation-1004',
+        }
+
+        with patch.object(
+            auth_utils, 'get_current_user', return_value=current_user
+        ), patch.dict(
+            os.environ, {'WHATSAPP_INVOICE_RESEND_ENABLED': 'true'}
+        ):
+            responses = [
+                self.client.get(
+                    f'/api/bills/{bill.id}/signature', headers=headers
+                ),
+                self.client.post(
+                    f'/api/bills/{bill.id}/signature',
+                    headers=headers,
+                    json=signature_payload,
+                ),
+                self.client.get(
+                    f'/api/bills/{bill.id}/invoice', headers=headers
+                ),
+                self.client.get(
+                    f'/api/bills/{bill.id}/invoice/html', headers=headers
+                ),
+                self.client.get(
+                    f'/api/bills/{bill.id}/invoice/pdf', headers=headers
+                ),
+                self.client.post(
+                    f'/api/bills/{bill.id}/share-link', headers=headers
+                ),
+                self.client.post(
+                    f'/api/bills/{bill.id}/whatsapp-invoice/resend',
+                    headers={**headers, 'Idempotency-Key': 'resend-branch-1004'},
+                ),
+            ]
+
+        self.assertTrue(all(response.status_code == 404 for response in responses))
+        invoice.reload()
+        self.assertEqual(invoice.invoice_status, 'awaiting_customer_confirmation')
+        self.assertIsNone(invoice.share_code)
 
     def test_react_invoice_ui_has_no_legacy_distribution_actions(self):
         frontend_components = Path(__file__).resolve().parent.parent / 'frontend' / 'src' / 'components'

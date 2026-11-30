@@ -1,10 +1,9 @@
 from flask import Blueprint, request, jsonify
 from mongoengine import Q
 from datetime import datetime, timedelta
-from models import Customer, Bill, WhatsAppTemplate, WhatsAppMessage, Staff
+from models import Customer, Bill, WhatsAppTemplate, WhatsAppMessage
 from utils.auth import require_auth, require_role, get_current_user
-from utils.whatsapp_service import send_whatsapp_message
-from utils.branch_filter import get_selected_branch, filter_by_branch
+from utils.branch_filter import get_selected_branch
 from models import to_dict
 
 customer_lifecycle_bp = Blueprint('customer_lifecycle', __name__)
@@ -174,84 +173,11 @@ def get_lifecycle_report(current_user=None):
 @customer_lifecycle_bp.route('/send-whatsapp', methods=['POST'])
 @require_role('manager', 'owner')
 def send_whatsapp_to_customers(current_user=None):
-    """Send WhatsApp message to selected customers"""
-    try:
-        data = request.json
-        customer_ids = data.get('customer_ids', [])
-        message_text = data.get('message_text')
-        template_id = data.get('template_id')
-        segment = data.get('segment')
-        
-        if not message_text and not template_id:
-            response = jsonify({'error': 'Message text or template ID required'})
-            response.headers.add('Access-Control-Allow-Origin', '*')
-            return response, 400
-        
-        template = None
-        if template_id:
-            template = WhatsAppTemplate.objects(id=template_id, status='active').first()
-            if not template:
-                response = jsonify({'error': 'Template not found or inactive'})
-                response.headers.add('Access-Control-Allow-Origin', '*')
-                return response, 404
-            message_text = template.message_text
-        
-        # Get branch for filtering
-        branch = get_selected_branch(current_user)
-        
-        # Get customers
-        if customer_ids:
-            customers = filter_by_branch(Customer.objects(id__in=customer_ids, whatsapp_consent=True), branch)
-        elif segment:
-            # Get all customers and filter by segment
-            all_customers = filter_by_branch(Customer.objects(whatsapp_consent=True), branch)
-            customers = [c for c in all_customers if calculate_customer_segment(c) == segment]
-        else:
-            response = jsonify({'error': 'Customer IDs or segment required'})
-            response.headers.add('Access-Control-Allow-Origin', '*')
-            return response, 400
-        
-        # Get current user (staff/manager)
-        sent_by = None
-        if current_user and current_user.get('user_type') == 'staff':
-            sent_by = Staff.objects(id=current_user['id']).first()
-        
-        sent_count = 0
-        failed_count = 0
-        messages = []
-        
-        for customer in customers:
-            result = send_whatsapp_message(customer, message_text, template)
-            
-            # Create message record
-            message = WhatsAppMessage(
-                customer=customer,
-                template=template,
-                message_text=message_text,
-                segment=segment or calculate_customer_segment(customer),
-                delivery_status=result.get('delivery_status', 'pending'),
-                sent_by=sent_by
-            )
-            message.save()
-            messages.append(to_dict(message))
-            
-            if result.get('success'):
-                sent_count += 1
-            else:
-                failed_count += 1
-        
-        response = jsonify({
-            'sent': sent_count,
-            'failed': failed_count,
-            'total': len(customers),
-            'messages': messages
-        })
-        response.headers.add('Access-Control-Allow-Origin', '*')
-        return response, 200
-    except Exception as e:
-        response = jsonify({'error': str(e)})
-        response.headers.add('Access-Control-Allow-Origin', '*')
-        return response, 500
+    """Fail closed: production sends must use the consented campaign queue."""
+    return jsonify({
+        'error': 'Legacy WhatsApp sending is disabled. Use Offer Campaigns.',
+        'error_code': 'legacy_whatsapp_send_disabled',
+    }), 410
 
 @customer_lifecycle_bp.route('/segments', methods=['GET'])
 @require_role('manager', 'owner')
