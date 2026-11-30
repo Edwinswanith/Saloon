@@ -101,6 +101,11 @@ export const getCampaignProgress = async (campaignId, options = {}) => {
   return readJson(response);
 };
 
+export const getCampaignRecipientIssues = async (campaignId, options = {}) => {
+  const response = await apiGet(`/api/campaigns/${campaignId}/recipient-issues`, options);
+  return readJson(response);
+};
+
 export const processQueuedCampaignBatch = async (campaignId, options = {}) => {
   const response = await apiPost('/api/campaigns/process-queue', {
     campaign_id: campaignId,

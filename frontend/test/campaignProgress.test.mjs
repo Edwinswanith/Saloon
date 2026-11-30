@@ -40,7 +40,7 @@ test('later delivered and failed webhooks become completed with issues', () => {
     failed_count: 1,
   }));
   assert.equal(state.phase, 'completed_with_issues');
-  assert.equal(state.label, 'Completed with issues');
+  assert.equal(state.label, 'Completed • 1 not delivered');
   assert.equal(state.unresolved, 0);
   assert.equal(shouldContinueSettlementPolling(state), false);
 });

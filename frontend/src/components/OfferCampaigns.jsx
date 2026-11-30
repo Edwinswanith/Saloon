@@ -6,6 +6,7 @@ import './OfferCampaigns.css';
 import { apiGet, apiPost } from '../utils/api';
 import {
   getCampaignProgress,
+  getCampaignRecipientIssues,
   processQueuedCampaignBatch,
 } from '../utils/campaignQueue';
 import {
@@ -34,7 +35,7 @@ const campaignProgressMessage = deliveryState => {
     return 'Some final delivery updates have not arrived yet. Accepted messages are not counted as delivered.';
   }
   if (deliveryState.phase === 'completed_with_issues') {
-    return 'Delivery updates are complete, but one or more recipients failed or need review.';
+    return 'Delivery updates are complete. Open the details to see which customers were not reached.';
   }
   if (deliveryState.phase === 'completed') {
     return 'All eligible recipients reached a delivered or read status.';
@@ -81,6 +82,9 @@ const OfferCampaigns = () => {
   const [activeCampaign, setActiveCampaign] = useState(null);
   const [processingRun, setProcessingRun] = useState(0);
   const [settlementTimedOutCampaignId, setSettlementTimedOutCampaignId] = useState(null);
+  const [expandedIssueCampaignId, setExpandedIssueCampaignId] = useState(null);
+  const [campaignIssues, setCampaignIssues] = useState({});
+  const [loadingIssueCampaignId, setLoadingIssueCampaignId] = useState(null);
 
   const syncCampaignProgress = useCallback((progress) => {
     setActiveCampaign(progress);
@@ -233,6 +237,55 @@ const OfferCampaigns = () => {
     }
   };
 
+  const toggleCampaignIssues = async (campaignId) => {
+    if (!campaignId) return;
+    if (expandedIssueCampaignId === campaignId) {
+      setExpandedIssueCampaignId(null);
+      return;
+    }
+    setExpandedIssueCampaignId(campaignId);
+    if (campaignIssues[campaignId]) return;
+
+    try {
+      setLoadingIssueCampaignId(campaignId);
+      const data = await getCampaignRecipientIssues(campaignId);
+      setCampaignIssues(current => ({
+        ...current,
+        [campaignId]: data.issues || [],
+      }));
+    } catch (error) {
+      setExpandedIssueCampaignId(null);
+      showError(error.message || 'Delivery details could not be loaded.');
+    } finally {
+      setLoadingIssueCampaignId(null);
+    }
+  };
+
+  const renderCampaignIssues = campaignId => {
+    if (expandedIssueCampaignId !== campaignId) return null;
+    if (loadingIssueCampaignId === campaignId) {
+      return <div className="campaign-issue-loading">Loading delivery details...</div>;
+    }
+    const issues = campaignIssues[campaignId] || [];
+    if (!issues.length) {
+      return <div className="campaign-issue-empty">No unresolved delivery issues found.</div>;
+    }
+    return (
+      <div className="campaign-issue-list">
+        {issues.map(issue => (
+          <div className="campaign-issue-item" key={`${issue.customer_id || issue.mobile}-${issue.status}`}>
+            <div>
+              <strong>{issue.customer_name || 'Customer'}</strong>
+              {issue.mobile && <span>{issue.mobile}</span>}
+            </div>
+            <p>{issue.message}</p>
+            {issue.error_code && <small>Meta reference: {issue.error_code}</small>}
+          </div>
+        ))}
+      </div>
+    );
+  };
+
   const activeDeliveryState = activeCampaign
     ? getCampaignDeliveryState(activeCampaign, {
       settlementTimedOut: settlementTimedOutCampaignId === activeCampaign.campaign_id,
@@ -278,6 +331,16 @@ const OfferCampaigns = () => {
                 <span className={`status-badge ${activeDeliveryState.badgeClass}`}>
                   {activeDeliveryState.label}
                 </span>
+                {(Number(activeCampaign.failed_count || 0) > 0
+                  || Number(activeCampaign.unknown_count || 0) > 0) && (
+                  <button
+                    type="button"
+                    className="campaign-issue-toggle"
+                    onClick={() => toggleCampaignIssues(activeCampaign.campaign_id)}
+                  >
+                    {expandedIssueCampaignId === activeCampaign.campaign_id ? 'Hide details' : 'View details'}
+                  </button>
+                )}
                 {activeCampaign.status === 'paused' && (
                   <button type="button" className="btn-primary" onClick={resumeActiveCampaign}>Resume</button>
                 )}
@@ -294,6 +357,7 @@ const OfferCampaigns = () => {
             {activeCampaign.pause_reason && (
               <div className="campaign-pause-reason">Paused: {activeCampaign.pause_reason}</div>
             )}
+            {renderCampaignIssues(activeCampaign.campaign_id)}
           </section>
         )}
 
@@ -347,8 +411,13 @@ const OfferCampaigns = () => {
                         || settlementTimedOutCampaignId === campaign.campaign_id
                       ),
                     });
+                    const hasIssues = (
+                      Number(campaign.failed_count || 0) > 0
+                      || Number(campaign.unknown_count || 0) > 0
+                    );
                     return (
-                    <tr key={campaign.id}>
+                    <React.Fragment key={campaign.id}>
+                    <tr>
                       <td>{campaign.name}</td>
                       <td>
                         <span className={`type-badge ${campaign.campaign_type || 'general'}`}>
@@ -372,9 +441,24 @@ const OfferCampaigns = () => {
                         <span className={`status-badge ${deliveryState.badgeClass}`}>
                           {deliveryState.label}
                         </span>
+                        {hasIssues && (
+                          <button
+                            type="button"
+                            className="campaign-issue-toggle table-toggle"
+                            onClick={() => toggleCampaignIssues(campaign.id)}
+                          >
+                            {expandedIssueCampaignId === campaign.id ? 'Hide details' : 'View details'}
+                          </button>
+                        )}
                       </td>
                       <td>{new Date(campaign.created_at).toLocaleDateString()}</td>
                     </tr>
+                    {hasIssues && expandedIssueCampaignId === campaign.id && (
+                      <tr className="campaign-issue-row">
+                        <td colSpan="17">{renderCampaignIssues(campaign.id)}</td>
+                      </tr>
+                    )}
+                    </React.Fragment>
                     );
                   })}
                 </tbody>

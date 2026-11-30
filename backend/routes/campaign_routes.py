@@ -2,6 +2,7 @@ from flask import Blueprint, request, jsonify
 from models import (
     Customer,
     Bill,
+    CampaignWhatsAppRecipient,
     OfferCampaign,
     WhatsAppMessage,
     WhatsAppWebhookEvent,
@@ -417,6 +418,48 @@ def _campaign_summary(campaign, *, duplicate=False):
         'status': campaign.status,
         'pause_code': campaign.pause_code or None,
         'pause_reason': campaign.pause_reason or None,
+    }
+
+
+def _campaign_delivery_issue_message(status, error_code):
+    if status == 'unknown':
+        return (
+            'The final WhatsApp delivery status is unavailable. '
+            'Verify the customer status before sending again.'
+        )
+    if str(error_code or '') == '131049':
+        return (
+            'WhatsApp temporarily limited this marketing message. '
+            'This customer may have received several marketing messages recently. '
+            'Try sending the offer on another day.'
+        )
+    return (
+        'WhatsApp could not deliver this message. '
+        'Review the Meta error reference before trying again.'
+    )
+
+
+def _campaign_recipient_issue_payload(recipient):
+    customer = getattr(recipient, 'customer', None)
+    customer_name = _customer_name(customer) if customer else 'Customer'
+    customer_mobile = str(getattr(customer, 'mobile', '') or '').strip()
+    recipient_mobile = customer_mobile or str(
+        getattr(recipient, 'normalized_recipient', '') or ''
+    )
+    status = str(getattr(recipient, 'status', '') or '')
+    error_code = str(getattr(recipient, 'error_code', '') or '')
+    return {
+        'customer_id': str(getattr(customer, 'id', '') or '') or None,
+        'customer_name': customer_name,
+        'mobile': recipient_mobile,
+        'status': status,
+        'error_code': error_code or None,
+        'message': _campaign_delivery_issue_message(status, error_code),
+        'status_updated_at': (
+            recipient.status_updated_at.isoformat()
+            if getattr(recipient, 'status_updated_at', None)
+            else None
+        ),
     }
 
 
@@ -1096,6 +1139,31 @@ def get_campaign_progress(campaign_id, current_user=None):
         'language': campaign.language_code,
         'created_at': campaign.created_at.isoformat() if campaign.created_at else None,
         'updated_at': campaign.updated_at.isoformat() if campaign.updated_at else None,
+    }), 200
+
+
+@campaign_bp.route('/<campaign_id>/recipient-issues', methods=['GET'])
+@require_role('manager', 'owner')
+def get_campaign_recipient_issues(campaign_id, current_user=None):
+    if not ObjectId.is_valid(campaign_id):
+        return jsonify({'error': 'Campaign not found.'}), 404
+
+    branch = get_selected_branch(request, current_user)
+    campaign = apply_branch_scope(
+        OfferCampaign.objects(id=campaign_id), branch, current_user
+    ).first()
+    if not campaign:
+        return jsonify({'error': 'Campaign not found.'}), 404
+
+    recipients = CampaignWhatsAppRecipient.objects(
+        campaign=campaign,
+        status__in=['failed', 'unknown'],
+    ).order_by('created_at')
+    issues = [_campaign_recipient_issue_payload(recipient) for recipient in recipients]
+    return jsonify({
+        'campaign_id': str(campaign.id),
+        'issue_count': len(issues),
+        'issues': issues,
     }), 200
 
 @campaign_bp.route('/', methods=['GET'])

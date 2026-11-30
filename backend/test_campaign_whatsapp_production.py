@@ -1129,6 +1129,64 @@ class CampaignProgressTests(unittest.TestCase):
         self.assertEqual(campaign.status, 'in_progress')
 
 
+class CampaignDeliveryIssueTests(unittest.TestCase):
+    def test_meta_131049_has_actionable_customer_message(self):
+        message = routes._campaign_delivery_issue_message('failed', '131049')
+        self.assertIn('may have received several marketing messages recently', message)
+        self.assertIn('another day', message)
+        self.assertNotIn('retry automatically', message.lower())
+
+    def test_issue_endpoint_is_branch_scoped_and_returns_failed_recipient(self):
+        campaign = SimpleNamespace(id='000000000000000000000050')
+        customer_record = SimpleNamespace(
+            id='000000000000000000000060',
+            first_name='Asha',
+            last_name='R',
+            mobile='9840192264',
+        )
+        recipient = SimpleNamespace(
+            customer=customer_record,
+            normalized_recipient='919840192264',
+            status='failed',
+            error_code='131049',
+            status_updated_at=None,
+        )
+        campaign_query = MagicMock()
+        scoped_query = MagicMock()
+        scoped_query.first.return_value = campaign
+        recipient_query = MagicMock()
+        recipient_query.order_by.return_value = [recipient]
+        app = Flask(__name__)
+
+        with app.test_request_context('/api/campaigns/000000000000000000000050/recipient-issues'), patch.object(
+            routes.OfferCampaign, 'objects', return_value=campaign_query
+        ), patch.object(
+            routes, 'apply_branch_scope', return_value=scoped_query
+        ) as apply_scope, patch.object(
+            routes, 'get_selected_branch', return_value='branch-record'
+        ), patch.object(
+            routes.CampaignWhatsAppRecipient,
+            'objects',
+            return_value=recipient_query,
+        ) as recipient_objects:
+            response, status = routes.get_campaign_recipient_issues.__wrapped__(
+                campaign.id,
+                current_user=OWNER,
+            )
+
+        self.assertEqual(status, 200)
+        payload = response.get_json()
+        self.assertEqual(payload['issue_count'], 1)
+        self.assertEqual(payload['issues'][0]['mobile'], '9840192264')
+        self.assertEqual(payload['issues'][0]['error_code'], '131049')
+        self.assertIn('another day', payload['issues'][0]['message'])
+        apply_scope.assert_called_once_with(campaign_query, 'branch-record', OWNER)
+        recipient_objects.assert_called_once_with(
+            campaign=campaign,
+            status__in=['failed', 'unknown'],
+        )
+
+
 class CampaignFrontendContractTests(unittest.TestCase):
     def test_offer_campaign_frontend_continues_queue_without_server_secret(self):
         root = Path(__file__).resolve().parents[1]
@@ -1175,8 +1233,10 @@ class CampaignFrontendContractTests(unittest.TestCase):
         self.assertIn('shouldContinueSettlementPolling', offer_campaigns)
         self.assertIn('CAMPAIGN_SETTLEMENT_WINDOW_MS', offer_campaigns)
         self.assertIn("'Waiting for delivery updates'", campaign_progress)
-        self.assertIn("'Completed with issues'", campaign_progress)
+        self.assertIn('not delivered', campaign_progress)
         self.assertIn("'Delivery updates pending'", campaign_progress)
+        self.assertIn('getCampaignRecipientIssues', offer_campaigns)
+        self.assertIn('View details', offer_campaigns)
         self.assertNotIn('Sending complete', frontend_source)
         self.assertIn('if (batch.deferred || batch.processed === false)', offer_campaigns)
         self.assertIn('batch.processed === false', offer_campaigns)

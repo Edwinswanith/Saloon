@@ -63,9 +63,10 @@ export const getCampaignDeliveryState = (campaign, { settlementTimedOut = false 
   }
 
   if (failed > 0 || unknown > 0) {
+    const issueCount = failed + unknown;
     return {
       phase: 'completed_with_issues',
-      label: 'Completed with issues',
+      label: `Completed • ${issueCount} not delivered`,
       badgeClass: 'attention_required',
       dispatchComplete: true,
       unresolved: 0,

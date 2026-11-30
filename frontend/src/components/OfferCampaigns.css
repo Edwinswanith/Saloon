@@ -517,6 +517,7 @@
   border-radius: 12px;
   font-size: 12px;
   font-weight: 500;
+  white-space: nowrap;
 }
 
 .status-badge.completed {
@@ -549,10 +550,77 @@
   color: var(--success-700);
 }
 
-.status-badge.failed,
-.status-badge.attention_required {
+.status-badge.failed {
   background: var(--error-100);
   color: var(--error-700);
+}
+
+.status-badge.attention_required {
+  background: var(--warning-100);
+  color: var(--warning-700);
+}
+
+.campaign-issue-toggle {
+  border: 0;
+  background: transparent;
+  color: var(--primary-700);
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 2px;
+}
+
+.campaign-issue-toggle:hover {
+  text-decoration: underline;
+}
+
+.campaign-issue-toggle.table-toggle {
+  display: block;
+  margin-top: 4px;
+}
+
+.campaigns-table th:nth-child(16),
+.campaigns-table td:nth-child(16) {
+  min-width: 190px;
+}
+
+.campaign-issue-row td {
+  background: var(--warning-50);
+  padding: 14px 18px;
+}
+
+.campaign-issue-list {
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.campaign-issue-item {
+  border-left: 3px solid var(--warning-500);
+  padding: 8px 12px;
+}
+
+.campaign-issue-item > div {
+  align-items: baseline;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.campaign-issue-item span,
+.campaign-issue-item small {
+  color: var(--gray-600);
+}
+
+.campaign-issue-item p {
+  margin: 5px 0;
+}
+
+.campaign-issue-loading,
+.campaign-issue-empty {
+  color: var(--gray-600);
+  font-size: 13px;
+  margin-top: 12px;
 }
 
 .type-badge {
