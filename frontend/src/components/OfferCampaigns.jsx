@@ -8,6 +8,13 @@ import {
   getCampaignProgress,
   processQueuedCampaignBatch,
 } from '../utils/campaignQueue';
+import {
+  CAMPAIGN_PROGRESS_POLL_INTERVAL_MS,
+  CAMPAIGN_SETTLEMENT_WINDOW_MS,
+  getCampaignDeliveryState,
+  hasSettlementWindowExpired,
+  shouldContinueSettlementPolling,
+} from '../utils/campaignProgress';
 import { showError, showSuccess } from '../utils/toast.jsx';
 import { useAuth } from '../contexts/AuthContext';
 import CompactSelect from './shared/CompactSelect';
@@ -19,37 +26,23 @@ const CAMPAIGN_TYPE_FILTER_OPTIONS = [
 ];
 
 const ACTIVE_CAMPAIGN_STATUSES = ['queued', 'processing', 'in_progress'];
-const STOP_CAMPAIGN_STATUSES = ['paused', 'completed', 'failed', 'attention_required', 'delivered', 'read'];
-
-const CAMPAIGN_STATUS_LABELS = {
-  pending: 'Pending',
-  queued: 'Queued',
-  processing: 'Sending',
-  in_progress: 'Sending',
-  completed: 'Sending complete',
-  attention_required: 'Completed with issues',
-  delivered: 'Delivered',
-  read: 'Read',
-  failed: 'Failed',
-  paused: 'Paused',
-};
-
-const campaignStatusLabel = status => CAMPAIGN_STATUS_LABELS[status] || status || 'Unknown';
-
-const campaignProgressMessage = campaign => {
-  if (campaign.status === 'completed') {
-    return 'All eligible messages were accepted by Meta. Delivery and read counts update from WhatsApp.';
+const campaignProgressMessage = deliveryState => {
+  if (deliveryState.phase === 'waiting_for_delivery') {
+    return 'Meta accepted the messages. Waiting for final delivery updates from WhatsApp.';
   }
-  if (campaign.status === 'attention_required') {
-    return 'Sending finished, but one or more recipients failed or need review.';
+  if (deliveryState.phase === 'delivery_updates_pending') {
+    return 'Some final delivery updates have not arrived yet. Accepted messages are not counted as delivered.';
   }
-  if (campaign.status === 'delivered' || campaign.status === 'read') {
-    return 'WhatsApp delivery updates have been received for this campaign.';
+  if (deliveryState.phase === 'completed_with_issues') {
+    return 'Delivery updates are complete, but one or more recipients failed or need review.';
   }
-  if (campaign.status === 'failed') {
+  if (deliveryState.phase === 'completed') {
+    return 'All eligible recipients reached a delivered or read status.';
+  }
+  if (deliveryState.phase === 'failed') {
     return 'No eligible message could be completed. Review the failed count before retrying.';
   }
-  if (campaign.status === 'paused') {
+  if (deliveryState.phase === 'paused') {
     return 'Sending is paused safely. Resolve the reason below, then resume the remaining queue.';
   }
   return 'Sending continues in controlled server batches and the counts update live.';
@@ -87,6 +80,16 @@ const OfferCampaigns = () => {
   const [campaignTypeFilter, setCampaignTypeFilter] = useState('all'); // 'all', 'general', 'birthday'
   const [activeCampaign, setActiveCampaign] = useState(null);
   const [processingRun, setProcessingRun] = useState(0);
+  const [settlementTimedOutCampaignId, setSettlementTimedOutCampaignId] = useState(null);
+
+  const syncCampaignProgress = useCallback((progress) => {
+    setActiveCampaign(progress);
+    setCampaigns(current => current.map(campaign => (
+      campaign.id === progress.campaign_id
+        ? { ...campaign, ...progress, id: campaign.id }
+        : campaign
+    )));
+  }, []);
 
   const fetchCampaigns = useCallback(async () => {
     try {
@@ -114,6 +117,7 @@ const OfferCampaigns = () => {
     if (!activeCampaign?.campaign_id) return undefined;
     const campaignId = activeCampaign.campaign_id;
     const controller = new AbortController();
+    let settlementStartedAt = null;
 
     const continueCampaign = async () => {
       try {
@@ -122,11 +126,13 @@ const OfferCampaigns = () => {
         });
 
         while (!controller.signal.aborted) {
-          setActiveCampaign(progress);
+          syncCampaignProgress(progress);
           const status = progress.status;
           const queued = Number(progress.queued_count || 0);
+          const processing = Number(progress.processing_count || 0);
+          const deliveryState = getCampaignDeliveryState(progress);
 
-          if (STOP_CAMPAIGN_STATUSES.includes(status)) {
+          if (status === 'paused') {
             fetchCampaigns();
             return;
           }
@@ -141,8 +147,8 @@ const OfferCampaigns = () => {
             progress = batch.campaign || await getCampaignProgress(campaignId, {
               signal: controller.signal,
             });
-            setActiveCampaign(progress);
-            if (batch.paused || STOP_CAMPAIGN_STATUSES.includes(progress.status)) {
+            syncCampaignProgress(progress);
+            if (batch.paused || progress.status === 'paused') {
               fetchCampaigns();
               return;
             }
@@ -155,14 +161,42 @@ const OfferCampaigns = () => {
             continue;
           }
 
-          if (!ACTIVE_CAMPAIGN_STATUSES.includes(status) || !progress.eligible_count) {
+          if (processing > 0 || !deliveryState.dispatchComplete) {
+            await waitFor(CAMPAIGN_PROGRESS_POLL_INTERVAL_MS, controller.signal);
+            progress = await getCampaignProgress(campaignId, {
+              signal: controller.signal,
+            });
+            continue;
+          }
+
+          if (shouldContinueSettlementPolling(deliveryState)) {
+            settlementStartedAt ??= Date.now();
+            if (hasSettlementWindowExpired(settlementStartedAt)) {
+              setSettlementTimedOutCampaignId(campaignId);
+              fetchCampaigns();
+              return;
+            }
+            const remainingWindow = CAMPAIGN_SETTLEMENT_WINDOW_MS - (
+              Date.now() - settlementStartedAt
+            );
+            await waitFor(
+              Math.min(CAMPAIGN_PROGRESS_POLL_INTERVAL_MS, remainingWindow),
+              controller.signal,
+            );
+            progress = await getCampaignProgress(campaignId, {
+              signal: controller.signal,
+            });
+            continue;
+          }
+
+          if (!progress.eligible_count) {
             fetchCampaigns();
             return;
           }
-          await waitFor(5000, controller.signal);
-          progress = await getCampaignProgress(campaignId, {
-            signal: controller.signal,
-          });
+
+          setSettlementTimedOutCampaignId(null);
+          fetchCampaigns();
+          return;
         }
       } catch (error) {
         if (!controller.signal.aborted && error.name !== 'AbortError') {
@@ -173,10 +207,11 @@ const OfferCampaigns = () => {
 
     continueCampaign();
     return () => controller.abort();
-  }, [activeCampaign?.campaign_id, fetchCampaigns, processingRun]);
+  }, [activeCampaign?.campaign_id, fetchCampaigns, processingRun, syncCampaignProgress]);
 
   const handleCampaignSent = (campaign) => {
     if (campaign?.campaign_id) {
+      setSettlementTimedOutCampaignId(null);
       setActiveCampaign(campaign);
       setProcessingRun(value => value + 1);
     }
@@ -190,12 +225,19 @@ const OfferCampaigns = () => {
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || 'Campaign could not be resumed.');
       setActiveCampaign(data);
+      setSettlementTimedOutCampaignId(null);
       setProcessingRun(value => value + 1);
       showSuccess('Campaign resumed and returned to the queue.');
     } catch (error) {
       showError(error.message || 'Campaign could not be resumed.');
     }
   };
+
+  const activeDeliveryState = activeCampaign
+    ? getCampaignDeliveryState(activeCampaign, {
+      settlementTimedOut: settlementTimedOutCampaignId === activeCampaign.campaign_id,
+    })
+    : null;
 
   return (
     <div className="offer-campaigns-page">
@@ -230,11 +272,11 @@ const OfferCampaigns = () => {
             <div className="campaign-progress-header">
               <div>
                 <h2>{activeCampaign.name || 'Campaign Progress'}</h2>
-                <p>{campaignProgressMessage(activeCampaign)}</p>
+                <p>{campaignProgressMessage(activeDeliveryState)}</p>
               </div>
               <div className="campaign-progress-status">
-                <span className={`status-badge ${activeCampaign.status}`}>
-                  {campaignStatusLabel(activeCampaign.status)}
+                <span className={`status-badge ${activeDeliveryState.badgeClass}`}>
+                  {activeDeliveryState.label}
                 </span>
                 {activeCampaign.status === 'paused' && (
                   <button type="button" className="btn-primary" onClick={resumeActiveCampaign}>Resume</button>
@@ -298,7 +340,14 @@ const OfferCampaigns = () => {
                   </tr>
                 </thead>
                 <tbody>
-                  {campaigns.map(campaign => (
+                  {campaigns.map(campaign => {
+                    const deliveryState = getCampaignDeliveryState(campaign, {
+                      settlementTimedOut: (
+                        settlementTimedOutCampaignId === campaign.id
+                        || settlementTimedOutCampaignId === campaign.campaign_id
+                      ),
+                    });
+                    return (
                     <tr key={campaign.id}>
                       <td>{campaign.name}</td>
                       <td>
@@ -320,13 +369,14 @@ const OfferCampaigns = () => {
                       <td>{campaign.failed_count}</td>
                       <td>{campaign.unknown_count || 0}</td>
                       <td>
-                        <span className={`status-badge ${campaign.status}`}>
-                          {campaignStatusLabel(campaign.status)}
+                        <span className={`status-badge ${deliveryState.badgeClass}`}>
+                          {deliveryState.label}
                         </span>
                       </td>
                       <td>{new Date(campaign.created_at).toLocaleDateString()}</td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

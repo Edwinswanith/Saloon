@@ -531,12 +531,14 @@
 
 .status-badge.queued,
 .status-badge.processing,
-.status-badge.in_progress {
+.status-badge.in_progress,
+.status-badge.waiting_for_delivery {
   background: var(--primary-100);
   color: var(--primary-700);
 }
 
-.status-badge.paused {
+.status-badge.paused,
+.status-badge.delivery_updates_pending {
   background: var(--warning-100);
   color: var(--warning-700);
 }

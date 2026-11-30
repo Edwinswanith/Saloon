@@ -12,8 +12,8 @@ from mongoengine.errors import NotUniqueError
 from utils.auth import get_current_user, require_auth, require_role
 from utils.branch_filter import apply_branch_scope, apply_branch_scope_to_match, get_selected_branch
 from utils.campaign_whatsapp import (
-    CAMPAIGN_TEMPLATE_LANGUAGE,
-    CAMPAIGN_TEMPLATE_NAME,
+    BIRTHDAY_CAMPAIGN_TEMPLATE_NAME,
+    GENERAL_CAMPAIGN_TEMPLATE_NAME,
     build_campaign_request_hash,
     campaign_batch_size,
     campaign_error_requires_pause,
@@ -26,9 +26,11 @@ from utils.campaign_whatsapp import (
     refresh_campaign_aggregates,
     release_campaign_lease,
     reserve_campaign_recipients,
+    resolve_campaign_template,
     resume_campaign,
     set_recipient_status,
     update_campaign_recipient_status,
+    validate_campaign_template,
 )
 from utils.env_config import RuntimeConfigurationError, get_app_runtime
 from utils.meta_whatsapp_service import (
@@ -42,7 +44,6 @@ from routes.whatsapp_integration_routes import (
     _enforce_send_rate_limits,
     _find_scoped_media_asset,
     _media_scope,
-    _production_template_image,
     _read_stored_image,
     _store_whatsapp_media_upload,
 )
@@ -395,6 +396,9 @@ def _campaign_summary(campaign, *, duplicate=False):
     return {
         'campaign_id': str(campaign.id),
         'duplicate': duplicate,
+        'campaign_type': getattr(campaign, 'campaign_type', 'general'),
+        'template_name': getattr(campaign, 'template_name', None),
+        'language': getattr(campaign, 'language_code', None),
         'requested_count': int(campaign.requested_count or 0),
         'eligible_count': int(campaign.eligible_count or 0),
         'excluded_count': int(campaign.excluded_count or 0),
@@ -537,9 +541,58 @@ def _safe_campaign_error(error, service=None):
     )
 
 
+def _resolve_requested_campaign_template(data):
+    campaign_type = data.get('campaign_type', 'general')
+    try:
+        config = resolve_campaign_template(campaign_type)
+    except ValueError:
+        return None, None, ('Unsupported campaign type.', 422)
+
+    requested_name = data.get('template_name')
+    requested_language = data.get('language')
+    if (
+        requested_name is not None
+        and requested_name != config['name']
+    ) or (
+        requested_language is not None
+        and requested_language != config['language']
+    ):
+        return None, None, (
+            'The selected template does not match the campaign type.', 422
+        )
+    return campaign_type, config, None
+
+
+def _get_approved_campaign_template(
+    service, campaign_type, media_asset_id,
+):
+    config = resolve_campaign_template(campaign_type)
+    template = next((
+        item for item in service.get_templates(status='APPROVED')
+        if item.get('name') == config['name']
+        and item.get('language') == config['language']
+    ), None)
+    if not validate_campaign_template(
+        template, campaign_type, media_asset_id
+    ):
+        raise MetaWhatsAppError(
+            'The required campaign template is unavailable or invalid.',
+            http_status=422,
+            code='campaign_template_unavailable',
+        )
+    return config, template
+
+
+def _birthday_first_name(recipient):
+    customer = getattr(recipient, 'customer', None)
+    first_name = str(getattr(customer, 'first_name', '') or '').strip()
+    return first_name or 'Customer'
+
+
 def _load_or_create_campaign(
     *, data, current_user, branch, filter_type, request_id, request_hash,
     media_asset, requested_count, eligible_count, exclusions,
+    campaign_type, template_name, language_code,
 ):
     existing = OfferCampaign.objects(client_request_id=request_id).first()
     if existing:
@@ -552,12 +605,12 @@ def _load_or_create_campaign(
         name=data.get('name', ''),
         message_text=data['message_text'],
         filter_type=filter_type,
-        campaign_type=data.get('campaign_type', 'general'),
+        campaign_type=campaign_type,
         branch=branch,
         client_request_id=request_id,
         request_hash=request_hash,
-        template_name=CAMPAIGN_TEMPLATE_NAME,
-        language_code=CAMPAIGN_TEMPLATE_LANGUAGE,
+        template_name=template_name,
+        language_code=language_code,
         media_asset=media_asset,
         requested_count=requested_count,
         eligible_count=eligible_count,
@@ -601,14 +654,17 @@ def _send_meta_campaign(data, current_user, branch, filter_type, customers, requ
     if request_error:
         return jsonify({'error': request_error[0], 'error_code': 'invalid_request_id'}), request_error[1]
 
-    template_name = data.get('template_name', CAMPAIGN_TEMPLATE_NAME)
-    language_code = data.get('language', CAMPAIGN_TEMPLATE_LANGUAGE)
-    media_asset_id = data.get('media_asset_id')
-    if template_name != CAMPAIGN_TEMPLATE_NAME or language_code != CAMPAIGN_TEMPLATE_LANGUAGE:
+    campaign_type, template_config, template_error = (
+        _resolve_requested_campaign_template(data)
+    )
+    if template_error:
         return jsonify({
-            'error': 'Only the approved Priyanka promotional template is supported.',
+            'error': template_error[0],
             'error_code': 'campaign_template_not_allowed',
-        }), 422
+        }), template_error[1]
+    template_name = template_config['name']
+    language_code = template_config['language']
+    media_asset_id = data.get('media_asset_id')
     if not isinstance(media_asset_id, str) or not ObjectId.is_valid(media_asset_id):
         return jsonify({
             'error': 'A valid private promotional image is required.',
@@ -627,20 +683,9 @@ def _send_meta_campaign(data, current_user, branch, filter_type, customers, requ
                 http_status=503,
                 code='sender_not_connected',
             )
-        template = next((
-            item for item in service.get_templates(status='APPROVED')
-            if item.get('name') == CAMPAIGN_TEMPLATE_NAME
-            and item.get('language') == CAMPAIGN_TEMPLATE_LANGUAGE
-            and item.get('status') == 'APPROVED'
-            and item.get('category') == 'MARKETING'
-        ), None)
-        if not template:
-            raise MetaWhatsAppError(
-                'The Priyanka promotional template is not approved.',
-                http_status=422,
-                code='campaign_template_unavailable',
-            )
-        _production_template_image(template, media_asset_id)
+        _get_approved_campaign_template(
+            service, campaign_type, media_asset_id
+        )
         tenant_id, media_branch, _owner_id = _media_scope(current_user)
         media_asset = _find_scoped_media_asset(media_asset_id, tenant_id, media_branch)
         if not media_asset:
@@ -661,6 +706,8 @@ def _send_meta_campaign(data, current_user, branch, filter_type, customers, requ
         media_asset_id=media_asset_id,
         branch_id=branch_id,
         message_text=data['message_text'],
+        template_name=template_name,
+        language_code=language_code,
     )
     campaign, created, conflict = _load_or_create_campaign(
         data=data,
@@ -673,6 +720,9 @@ def _send_meta_campaign(data, current_user, branch, filter_type, customers, requ
         requested_count=len(requested_ids),
         eligible_count=len(eligible),
         exclusions=exclusions,
+        campaign_type=campaign_type,
+        template_name=template_name,
+        language_code=language_code,
     )
     if conflict:
         return jsonify({'error': conflict[0], 'error_code': 'idempotency_conflict'}), conflict[1]
@@ -782,6 +832,24 @@ def _process_campaign_batch(campaign_id=None):
     refresh_campaign_aggregates(campaign)
     service = None
     try:
+        campaign_type = getattr(campaign, 'campaign_type', None)
+        try:
+            template_config = resolve_campaign_template(campaign_type)
+        except ValueError as exc:
+            raise MetaWhatsAppError(
+                'The campaign type is unsupported.',
+                http_status=422,
+                code='configuration_invalid',
+            ) from exc
+        if (
+            campaign.template_name != template_config['name']
+            or campaign.language_code != template_config['language']
+        ):
+            raise MetaWhatsAppError(
+                'The persisted campaign template is invalid.',
+                http_status=422,
+                code='configuration_invalid',
+            )
         service = MetaWhatsAppService(production=True)
         service.assert_configured()
         sender = service.get_sender()
@@ -791,21 +859,10 @@ def _process_campaign_batch(campaign_id=None):
                 http_status=503,
                 code='sender_not_connected',
             )
-        template = next((
-            item for item in service.get_templates(status='APPROVED')
-            if item.get('name') == CAMPAIGN_TEMPLATE_NAME
-            and item.get('language') == CAMPAIGN_TEMPLATE_LANGUAGE
-            and item.get('status') == 'APPROVED'
-            and item.get('category') == 'MARKETING'
-        ), None)
-        if not template:
-            raise MetaWhatsAppError(
-                'The Priyanka promotional template is not approved.',
-                http_status=422,
-                code='campaign_template_unavailable',
-            )
         media_asset_id = str(campaign.media_asset.id) if campaign.media_asset else ''
-        _production_template_image(template, media_asset_id)
+        _get_approved_campaign_template(
+            service, campaign_type, media_asset_id
+        )
         media_asset = _find_scoped_media_asset(
             media_asset_id,
             f'production:{SALON_PRODUCTION_WABA_ID}',
@@ -868,11 +925,25 @@ def _process_campaign_batch(campaign_id=None):
                 campaign.created_by_id or 'campaign-worker',
                 production=True,
             )
+            if (
+                recipient.template_name != template_config['name']
+                or recipient.language_code != template_config['language']
+            ):
+                raise MetaWhatsAppError(
+                    'The recipient template does not match its campaign.',
+                    http_status=422,
+                    code='configuration_invalid',
+                )
+            send_options = {'media_id': media_id}
+            if campaign_type == 'birthday':
+                send_options['body_parameters'] = [
+                    _birthday_first_name(recipient)
+                ]
             result = service.send_template(
                 recipient.normalized_recipient,
-                CAMPAIGN_TEMPLATE_NAME,
-                CAMPAIGN_TEMPLATE_LANGUAGE,
-                media_id=media_id,
+                recipient.template_name,
+                recipient.language_code,
+                **send_options,
             )
             set_recipient_status(
                 recipient,
@@ -1046,7 +1117,10 @@ def get_campaigns(current_user=None):
         for campaign in campaigns:
             if (
                 campaign.status == 'in_progress'
-                and campaign.template_name == CAMPAIGN_TEMPLATE_NAME
+                and campaign.template_name in {
+                    GENERAL_CAMPAIGN_TEMPLATE_NAME,
+                    BIRTHDAY_CAMPAIGN_TEMPLATE_NAME,
+                }
             ):
                 refresh_campaign_aggregates(campaign)
             result.append({

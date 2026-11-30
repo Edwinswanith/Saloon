@@ -11,8 +11,21 @@ from pymongo import ReturnDocument, UpdateOne
 from models import CampaignWhatsAppRecipient, OfferCampaign
 
 
-CAMPAIGN_TEMPLATE_NAME = 'priyanka_promotional_offer'
+GENERAL_CAMPAIGN_TEMPLATE_NAME = 'priyanka_promotional_offer'
+BIRTHDAY_CAMPAIGN_TEMPLATE_NAME = 'priyanka_birthday_offer'
 CAMPAIGN_TEMPLATE_LANGUAGE = 'en_US'
+CAMPAIGN_TEMPLATE_CONFIG = {
+    'general': {
+        'name': GENERAL_CAMPAIGN_TEMPLATE_NAME,
+        'language': CAMPAIGN_TEMPLATE_LANGUAGE,
+        'body_parameter_count': 0,
+    },
+    'birthday': {
+        'name': BIRTHDAY_CAMPAIGN_TEMPLATE_NAME,
+        'language': CAMPAIGN_TEMPLATE_LANGUAGE,
+        'body_parameter_count': 1,
+    },
+}
 DEFAULT_BATCH_SIZE = 20
 MAX_PROCESSING_BATCH_SIZE = 100
 PERSISTENCE_CHUNK_SIZE = 500
@@ -51,14 +64,75 @@ def normalize_indian_campaign_phone(value):
     return digits if re.fullmatch(r'91[6-9][0-9]{9}', digits) else None
 
 
-def build_campaign_request_hash(*, customer_ids, media_asset_id, branch_id, message_text):
+def resolve_campaign_template(campaign_type):
+    config = CAMPAIGN_TEMPLATE_CONFIG.get(campaign_type)
+    if not config:
+        raise ValueError('Unsupported campaign type.')
+    return config.copy()
+
+
+def validate_campaign_template(template, campaign_type, media_asset_id):
+    """Validate the fixed Meta template shape for one campaign type."""
+    config = resolve_campaign_template(campaign_type)
+    if (
+        not isinstance(template, dict)
+        or template.get('name') != config['name']
+        or template.get('language') != config['language']
+        or template.get('status') != 'APPROVED'
+        or template.get('category') != 'MARKETING'
+    ):
+        return False
+
+    components = template.get('components')
+    if not isinstance(components, list) or not components:
+        return False
+
+    image_headers = 0
+    body_components = 0
+    body_parameters = []
+    for component in components:
+        if not isinstance(component, dict):
+            return False
+        component_type = component.get('type')
+        component_format = component.get('format')
+        text = str(component.get('text', ''))
+        parameters = re.findall(r'\{\{([0-9]+)\}\}', text)
+
+        if component_type == 'HEADER':
+            if component_format != 'IMAGE' or parameters:
+                return False
+            image_headers += 1
+        elif component_type == 'BODY':
+            body_components += 1
+            body_parameters.extend(parameters)
+        elif component_type == 'FOOTER':
+            if parameters:
+                return False
+        else:
+            return False
+
+    expected_parameters = (
+        ['1'] if config['body_parameter_count'] == 1 else []
+    )
+    return (
+        image_headers == 1
+        and body_components == 1
+        and bool(media_asset_id)
+        and body_parameters == expected_parameters
+    )
+
+
+def build_campaign_request_hash(
+    *, customer_ids, media_asset_id, branch_id, message_text,
+    template_name, language_code,
+):
     payload = {
         'customer_ids': sorted(customer_ids),
         'media_asset_id': media_asset_id,
         'branch_id': branch_id,
         'message_text': message_text,
-        'template_name': CAMPAIGN_TEMPLATE_NAME,
-        'language_code': CAMPAIGN_TEMPLATE_LANGUAGE,
+        'template_name': template_name,
+        'language_code': language_code,
     }
     canonical = json.dumps(payload, sort_keys=True, separators=(',', ':'))
     return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
@@ -95,8 +169,8 @@ def reserve_campaign_recipients(campaign, eligible, media_asset, account):
             'branch': _reference_id(branch) if branch else None,
             'waba_id': account['waba_id'],
             'phone_number_id': account['phone_number_id'],
-            'template_name': CAMPAIGN_TEMPLATE_NAME,
-            'language_code': CAMPAIGN_TEMPLATE_LANGUAGE,
+            'template_name': campaign.template_name,
+            'language_code': campaign.language_code,
             'media_asset': media_asset_id,
             'normalized_recipient': normalized_phone,
             'status': 'queued',
@@ -109,7 +183,7 @@ def reserve_campaign_recipients(campaign, eligible, media_asset, account):
             {
                 'campaign': campaign_id,
                 'customer': customer_id,
-                'template_name': CAMPAIGN_TEMPLATE_NAME,
+                'template_name': campaign.template_name,
             },
             {'$setOnInsert': document},
             upsert=True,

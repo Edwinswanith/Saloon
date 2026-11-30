@@ -13,7 +13,12 @@ os.environ.setdefault('JWT_SECRET', 'synthetic-campaign-test-jwt-secret')
 
 from routes import campaign_routes as routes
 from utils import campaign_whatsapp as campaign_wa
-from utils.meta_whatsapp_service import MetaWhatsAppError
+from utils.meta_whatsapp_service import (
+    MetaWhatsAppError,
+    MetaWhatsAppService,
+    SALON_PRODUCTION_PHONE_NUMBER_ID,
+    SALON_PRODUCTION_WABA_ID,
+)
 
 
 REQUEST_ID = '00000000-0000-4000-8000-000000000020'
@@ -26,14 +31,33 @@ BASE_ENV = {
     'WHATSAPP_CAMPAIGN_BATCH_SIZE': '20',
     'WHATSAPP_CAMPAIGN_WORKER_SECRET': 's' * 32,
 }
-IMAGE_TEMPLATE = {
-    'name': campaign_wa.CAMPAIGN_TEMPLATE_NAME,
+META_ENV = {
+    **BASE_ENV,
+    'META_GRAPH_API_VERSION': 'v26.0',
+    'META_WA_ACCESS_TOKEN': 'synthetic-campaign-access-token',
+    'META_WA_PHONE_NUMBER_ID': SALON_PRODUCTION_PHONE_NUMBER_ID,
+    'META_WA_BUSINESS_ACCOUNT_ID': SALON_PRODUCTION_WABA_ID,
+    'META_WA_APP_SECRET': 'synthetic-app-secret',
+    'META_WA_WEBHOOK_VERIFY_TOKEN': 'synthetic-verify-token',
+}
+GENERAL_IMAGE_TEMPLATE = {
+    'name': campaign_wa.GENERAL_CAMPAIGN_TEMPLATE_NAME,
     'language': campaign_wa.CAMPAIGN_TEMPLATE_LANGUAGE,
     'status': 'APPROVED',
     'category': 'MARKETING',
     'components': [
         {'type': 'HEADER', 'format': 'IMAGE'},
         {'type': 'BODY', 'text': 'Priyanka promotional offer'},
+    ],
+}
+BIRTHDAY_IMAGE_TEMPLATE = {
+    'name': campaign_wa.BIRTHDAY_CAMPAIGN_TEMPLATE_NAME,
+    'language': campaign_wa.CAMPAIGN_TEMPLATE_LANGUAGE,
+    'status': 'APPROVED',
+    'category': 'MARKETING',
+    'components': [
+        {'type': 'HEADER', 'format': 'IMAGE'},
+        {'type': 'BODY', 'text': 'Happy Birthday {{1}}!'},
     ],
 }
 
@@ -50,13 +74,28 @@ class FakeDocument:
         return self
 
 
+class FakeResponse:
+    status_code = 200
+    headers = {}
+
+    def __init__(self, body):
+        self.body = body
+
+    def json(self):
+        return self.body
+
+
 class FakeCampaign(FakeDocument):
-    def __init__(self, eligible_count=0):
+    def __init__(self, eligible_count=0, campaign_type='general'):
         self.id = '000000000000000000000050'
         self.branch = None
         self.media_asset = SimpleNamespace(id=MEDIA_ID)
         self.meta_media_id = None
         self.created_by_id = OWNER['user_id']
+        self.campaign_type = campaign_type
+        template = campaign_wa.resolve_campaign_template(campaign_type)
+        self.template_name = template['name']
+        self.language_code = template['language']
         self.requested_count = eligible_count
         self.eligible_count = eligible_count
         self.excluded_count = 0
@@ -78,37 +117,86 @@ class FakeCampaign(FakeDocument):
 
 
 class FakeRecipient(FakeDocument):
-    def __init__(self, index, campaign=None):
+    def __init__(self, index, campaign=None, first_name=None):
         self.id = f'{index + 1000:024x}'
         self.normalized_recipient = f'91987654{index:04d}'
         self.campaign = campaign
+        template = campaign_wa.resolve_campaign_template(
+            getattr(campaign, 'campaign_type', 'general')
+        )
+        self.template_name = template['name']
+        self.language_code = template['language']
+        self.customer = SimpleNamespace(
+            first_name=first_name if first_name is not None else f'Customer{index}'
+        )
         self.status = 'queued'
         self.meta_message_id = None
         self.error_code = None
         self.error_message = None
 
 
-def customer(index, *, consent=True, mobile=None):
+def customer(index, *, consent=True, mobile=None, first_name=None):
     return SimpleNamespace(
         id=f'{index:024x}',
         mobile=mobile or f'98765{index:05d}',
         whatsapp_consent=consent,
         branch=None,
+        first_name=first_name if first_name is not None else f'Customer{index}',
     )
 
 
 def payload(customer_ids, **overrides):
+    campaign_type = overrides.pop('campaign_type', 'general')
+    template = campaign_wa.resolve_campaign_template(campaign_type)
     value = {
         'request_id': REQUEST_ID,
         'message_text': 'Internal CRM campaign description',
         'customer_ids': customer_ids,
         'delivery_method': 'api',
-        'template_name': campaign_wa.CAMPAIGN_TEMPLATE_NAME,
-        'language': campaign_wa.CAMPAIGN_TEMPLATE_LANGUAGE,
+        'campaign_type': campaign_type,
+        'template_name': template['name'],
+        'language': template['language'],
         'media_asset_id': MEDIA_ID,
     }
     value.update(overrides)
     return value
+
+
+class CampaignTemplatePayloadTests(unittest.TestCase):
+    def test_birthday_payload_combines_image_header_and_first_name_body(self):
+        captured = {}
+
+        def request_func(method, url, **kwargs):
+            captured.update(kwargs['json'])
+            return FakeResponse({'messages': [{'id': 'wamid.birthday'}]})
+
+        with patch.dict(os.environ, META_ENV, clear=True):
+            MetaWhatsAppService(
+                production=True, request_func=request_func
+            ).send_template(
+                '919876543210',
+                campaign_wa.BIRTHDAY_CAMPAIGN_TEMPLATE_NAME,
+                campaign_wa.CAMPAIGN_TEMPLATE_LANGUAGE,
+                media_id='1234567890',
+                body_parameters=['Asha'],
+            )
+
+        self.assertEqual(captured['template'], {
+            'name': campaign_wa.BIRTHDAY_CAMPAIGN_TEMPLATE_NAME,
+            'language': {'code': campaign_wa.CAMPAIGN_TEMPLATE_LANGUAGE},
+            'components': [
+                {
+                    'type': 'header',
+                    'parameters': [
+                        {'type': 'image', 'image': {'id': '1234567890'}}
+                    ],
+                },
+                {
+                    'type': 'body',
+                    'parameters': [{'type': 'text', 'text': 'Asha'}],
+                },
+            ],
+        })
 
 
 class CampaignCreationTests(unittest.TestCase):
@@ -122,7 +210,9 @@ class CampaignCreationTests(unittest.TestCase):
         service.business_account_id = '4800759546811980'
         service.phone_number_id = '1521113507744203'
         service.get_sender.return_value = {'phone_status': 'CONNECTED'}
-        service.get_templates.return_value = [IMAGE_TEMPLATE]
+        service.get_templates.return_value = [
+            GENERAL_IMAGE_TEMPLATE, BIRTHDAY_IMAGE_TEMPLATE,
+        ]
         return service
 
     def call(self, data, customers, *, env=None):
@@ -173,6 +263,95 @@ class CampaignCreationTests(unittest.TestCase):
             'excluded_no_consent': 1,
             'excluded_invalid_phone': 1,
         })
+
+    def test_campaign_types_resolve_to_fixed_templates(self):
+        self.assertEqual(campaign_wa.resolve_campaign_template('general'), {
+            'name': 'priyanka_promotional_offer',
+            'language': 'en_US',
+            'body_parameter_count': 0,
+        })
+        self.assertEqual(campaign_wa.resolve_campaign_template('birthday'), {
+            'name': 'priyanka_birthday_offer',
+            'language': 'en_US',
+            'body_parameter_count': 1,
+        })
+        with self.assertRaises(ValueError):
+            campaign_wa.resolve_campaign_template('arbitrary')
+
+    def test_campaign_template_validation_is_type_specific(self):
+        self.assertTrue(campaign_wa.validate_campaign_template(
+            GENERAL_IMAGE_TEMPLATE, 'general', MEDIA_ID
+        ))
+        self.assertTrue(campaign_wa.validate_campaign_template(
+            BIRTHDAY_IMAGE_TEMPLATE, 'birthday', MEDIA_ID
+        ))
+        self.assertFalse(campaign_wa.validate_campaign_template(
+            BIRTHDAY_IMAGE_TEMPLATE, 'general', MEDIA_ID
+        ))
+        self.assertFalse(campaign_wa.validate_campaign_template(
+            {**BIRTHDAY_IMAGE_TEMPLATE, 'status': 'PENDING'},
+            'birthday', MEDIA_ID,
+        ))
+        self.assertFalse(campaign_wa.validate_campaign_template(
+            {**BIRTHDAY_IMAGE_TEMPLATE, 'components': [
+                {'type': 'HEADER', 'format': 'IMAGE'},
+                {'type': 'BODY', 'text': 'Happy Birthday {{2}}!'},
+            ]},
+            'birthday', MEDIA_ID,
+        ))
+
+    def test_request_hash_includes_resolved_template(self):
+        common = {
+            'customer_ids': ['000000000000000000000001'],
+            'media_asset_id': MEDIA_ID,
+            'branch_id': '000000000000000000000010',
+            'message_text': 'Internal notes',
+            'language_code': 'en_US',
+        }
+        general_hash = campaign_wa.build_campaign_request_hash(
+            **common,
+            template_name=campaign_wa.GENERAL_CAMPAIGN_TEMPLATE_NAME,
+        )
+        birthday_hash = campaign_wa.build_campaign_request_hash(
+            **common,
+            template_name=campaign_wa.BIRTHDAY_CAMPAIGN_TEMPLATE_NAME,
+        )
+        self.assertNotEqual(general_hash, birthday_hash)
+
+    def test_campaign_persists_resolved_template(self):
+        media = SimpleNamespace(id=MEDIA_ID)
+        exclusions = {
+            'excluded_no_consent': 0,
+            'excluded_invalid_phone': 0,
+            'excluded_not_found': 0,
+        }
+        for campaign_type in ('general', 'birthday'):
+            with self.subTest(campaign_type=campaign_type):
+                config = campaign_wa.resolve_campaign_template(campaign_type)
+                with patch.object(routes.OfferCampaign, 'objects') as objects, patch.object(
+                    routes.OfferCampaign, 'save'
+                ):
+                    objects.return_value.first.return_value = None
+                    campaign, created, conflict = routes._load_or_create_campaign(
+                        data={'name': 'Campaign', 'message_text': 'Notes'},
+                        current_user=OWNER,
+                        branch=None,
+                        filter_type='all',
+                        request_id=REQUEST_ID,
+                        request_hash='a' * 64,
+                        media_asset=media,
+                        requested_count=1,
+                        eligible_count=1,
+                        exclusions=exclusions,
+                        campaign_type=campaign_type,
+                        template_name=config['name'],
+                        language_code=config['language'],
+                    )
+                self.assertTrue(created)
+                self.assertIsNone(conflict)
+                self.assertEqual(campaign.campaign_type, campaign_type)
+                self.assertEqual(campaign.template_name, config['name'])
+                self.assertEqual(campaign.language_code, config['language'])
 
     def test_150_selected_queues_137_and_starts_first_batch(self):
         customers = [customer(index + 1) for index in range(150)]
@@ -304,16 +483,48 @@ class CampaignCreationTests(unittest.TestCase):
             )
         self.assertEqual((status, body['error_code']), (422, 'campaign_template_not_allowed'))
         service.assert_not_called()
+        with patch.object(routes, 'MetaWhatsAppService') as service:
+            body, status = self.call(
+                payload(
+                    [str(item.id)],
+                    campaign_type='birthday',
+                    template_name=campaign_wa.GENERAL_CAMPAIGN_TEMPLATE_NAME,
+                ),
+                [item],
+            )
+        self.assertEqual((status, body['error_code']), (422, 'campaign_template_not_allowed'))
+        service.assert_not_called()
+        unsupported = payload([str(item.id)])
+        unsupported['campaign_type'] = 'unsupported'
+        with patch.object(routes, 'MetaWhatsAppService') as service:
+            body, status = self.call(unsupported, [item])
+        self.assertEqual((status, body['error_code']), (422, 'campaign_template_not_allowed'))
+        service.assert_not_called()
         body, status = self.call(payload([str(item.id)], media_asset_id=''), [item])
         self.assertEqual((status, body['error_code']), (422, 'campaign_media_required'))
 
     def test_approved_marketing_template_is_checked_before_queueing(self):
         item = customer(1)
         service = self.configured_service()
-        service.get_templates.return_value = [{**IMAGE_TEMPLATE, 'category': 'UTILITY'}]
+        service.get_templates.return_value = [
+            {**GENERAL_IMAGE_TEMPLATE, 'category': 'UTILITY'}
+        ]
         with patch.object(routes, 'MetaWhatsAppService', return_value=service):
             body, status = self.call(payload([str(item.id)]), [item])
         self.assertEqual((status, body['error_code']), (422, 'campaign_template_unavailable'))
+
+    def test_unapproved_birthday_template_prevents_queue_creation(self):
+        item = customer(1, first_name='Asha')
+        service = self.configured_service()
+        service.get_templates.return_value = [GENERAL_IMAGE_TEMPLATE]
+        with patch.object(routes, 'MetaWhatsAppService', return_value=service), patch.object(
+            routes, '_load_or_create_campaign'
+        ) as create_campaign:
+            body, status = self.call(
+                payload([str(item.id)], campaign_type='birthday'), [item]
+            )
+        self.assertEqual((status, body['error_code']), (422, 'campaign_template_unavailable'))
+        create_campaign.assert_not_called()
 
     def test_retry_reserves_idempotently_but_never_sends(self):
         item = customer(1)
@@ -376,6 +587,32 @@ class QueuePersistenceTests(unittest.TestCase):
             [500, 500, 201],
         )
 
+    def test_recipient_records_store_campaign_template_identity(self):
+        media = SimpleNamespace(id=MEDIA_ID)
+        for campaign_type in ('general', 'birthday'):
+            with self.subTest(campaign_type=campaign_type):
+                campaign = FakeCampaign(1, campaign_type=campaign_type)
+                collection = MagicMock()
+                collection.bulk_write.return_value = SimpleNamespace(upserted_count=1)
+                with patch.object(
+                    campaign_wa.CampaignWhatsAppRecipient,
+                    '_get_collection',
+                    return_value=collection,
+                ):
+                    campaign_wa.reserve_campaign_recipients(
+                        campaign,
+                        [(customer(1), '919876543210')],
+                        media,
+                        {'waba_id': 'waba', 'phone_number_id': 'phone'},
+                    )
+                operation = collection.bulk_write.call_args.args[0][0]
+                document = operation._doc['$setOnInsert']
+                self.assertEqual(document['template_name'], campaign.template_name)
+                self.assertEqual(document['language_code'], campaign.language_code)
+                self.assertEqual(
+                    operation._filter['template_name'], campaign.template_name
+                )
+
     def test_worker_claim_query_can_never_reclaim_accepted_recipient(self):
         campaign = FakeCampaign(1)
         collection = MagicMock()
@@ -399,7 +636,9 @@ class CampaignWorkerTests(unittest.TestCase):
         service.business_account_id = '4800759546811980'
         service.phone_number_id = '1521113507744203'
         service.get_sender.return_value = {'phone_status': 'CONNECTED'}
-        service.get_templates.return_value = [IMAGE_TEMPLATE]
+        service.get_templates.return_value = [
+            GENERAL_IMAGE_TEMPLATE, BIRTHDAY_IMAGE_TEMPLATE,
+        ]
         service.upload_image.return_value = '1234567890'
         service.send_template.side_effect = lambda *args, **kwargs: {
             'message_id': f'wamid.{args[0]}', 'status': 'accepted'
@@ -546,9 +785,67 @@ class CampaignWorkerTests(unittest.TestCase):
         self.assertEqual(result['accepted_in_batch'], 20)
         self.assertEqual(claim.call_count, 20)
         self.assertEqual(service.send_template.call_count, 20)
+        for send_call in service.send_template.call_args_list:
+            self.assertEqual(
+                send_call.args[1], campaign_wa.GENERAL_CAMPAIGN_TEMPLATE_NAME
+            )
+            self.assertEqual(
+                send_call.args[2], campaign_wa.CAMPAIGN_TEMPLATE_LANGUAGE
+            )
+            self.assertEqual(send_call.kwargs['media_id'], '1234567890')
+            self.assertNotIn('body_parameters', send_call.kwargs)
         service.upload_image.assert_called_once_with(b'synthetic-image', 'image/jpeg')
         self.assertEqual(campaign.meta_media_id, '1234567890')
         release.assert_called_once_with(campaign)
+
+    def test_birthday_worker_personalizes_each_recipient_first_name(self):
+        campaign = FakeCampaign(3, campaign_type='birthday')
+        recipients = [
+            FakeRecipient(1, campaign, first_name='Asha'),
+            FakeRecipient(2, campaign, first_name='Meena'),
+            FakeRecipient(3, campaign, first_name=''),
+        ]
+        service = self.configured_service()
+        media = SimpleNamespace(id=MEDIA_ID, content_type='image/jpeg')
+
+        with patch.dict(
+            os.environ, {**BASE_ENV, 'WHATSAPP_CAMPAIGN_BATCH_SIZE': '3'}, clear=True
+        ), patch.object(
+            routes, 'claim_campaign', return_value=campaign
+        ), patch.object(
+            routes, 'expire_ambiguous_recipient_claims', return_value=0
+        ), patch.object(
+            routes, 'MetaWhatsAppService', return_value=service
+        ), patch.object(
+            routes, '_find_scoped_media_asset', return_value=media
+        ), patch.object(
+            routes, '_read_stored_image', return_value=b'birthday-image'
+        ), patch.object(
+            routes, 'claim_queued_recipient', side_effect=[*recipients, None]
+        ), patch.object(
+            routes, '_enforce_send_rate_limits'
+        ), patch.object(
+            routes, 'WhatsAppWebhookEvent'
+        ) as webhook, patch.object(
+            routes, 'refresh_campaign_aggregates', return_value=campaign
+        ), patch.object(routes, 'release_campaign_lease'):
+            webhook.objects.return_value.order_by.return_value = []
+            result = routes._process_campaign_batch()
+
+        self.assertEqual(result['accepted_in_batch'], 3)
+        self.assertEqual(service.send_template.call_count, 3)
+        first_call, second_call, third_call = service.send_template.call_args_list
+        for send_call in (first_call, second_call, third_call):
+            self.assertEqual(
+                send_call.args[1], campaign_wa.BIRTHDAY_CAMPAIGN_TEMPLATE_NAME
+            )
+            self.assertEqual(
+                send_call.args[2], campaign_wa.CAMPAIGN_TEMPLATE_LANGUAGE
+            )
+            self.assertEqual(send_call.kwargs['media_id'], '1234567890')
+        self.assertEqual(first_call.kwargs['body_parameters'], ['Asha'])
+        self.assertEqual(second_call.kwargs['body_parameters'], ['Meena'])
+        self.assertEqual(third_call.kwargs['body_parameters'], ['Customer'])
 
     def test_one_start_and_authenticated_batches_drain_150_without_duplicates(self):
         campaign = FakeCampaign(150)
@@ -846,7 +1143,12 @@ class CampaignFrontendContractTests(unittest.TestCase):
         offer_campaigns = (
             root / 'frontend' / 'src' / 'components' / 'OfferCampaigns.jsx'
         ).read_text(encoding='utf-8')
-        frontend_source = '\n'.join((components, utility, offer_campaigns))
+        campaign_progress = (
+            root / 'frontend' / 'src' / 'utils' / 'campaignProgress.js'
+        ).read_text(encoding='utf-8')
+        frontend_source = '\n'.join((
+            components, utility, offer_campaigns, campaign_progress,
+        ))
 
         for forbidden in (
             'wa.me', 'window.open', 'direct_whatsapp',
@@ -859,19 +1161,29 @@ class CampaignFrontendContractTests(unittest.TestCase):
             '/api/campaigns/process-queue',
             '/api/campaigns/${campaignId}',
             "delivery_method: 'api'",
-            "template_name: CAMPAIGN_TEMPLATE_NAME",
+            'template_name: templateName',
             "language: CAMPAIGN_TEMPLATE_LANGUAGE",
             'media_asset_id: mediaAssetId',
             "'Idempotency-Key': requestId",
+            "general: 'priyanka_promotional_offer'",
+            "birthday: 'priyanka_birthday_offer'",
         ):
             self.assertIn(required, utility)
         self.assertIn('processQueuedCampaignBatch', offer_campaigns)
         self.assertIn('while (!controller.signal.aborted)', offer_campaigns)
         self.assertIn('queued > 0', offer_campaigns)
-        self.assertIn("completed: 'Sending complete'", offer_campaigns)
+        self.assertIn('shouldContinueSettlementPolling', offer_campaigns)
+        self.assertIn('CAMPAIGN_SETTLEMENT_WINDOW_MS', offer_campaigns)
+        self.assertIn("'Waiting for delivery updates'", campaign_progress)
+        self.assertIn("'Completed with issues'", campaign_progress)
+        self.assertIn("'Delivery updates pending'", campaign_progress)
+        self.assertNotIn('Sending complete', frontend_source)
         self.assertIn('if (batch.deferred || batch.processed === false)', offer_campaigns)
         self.assertIn('batch.processed === false', offer_campaigns)
         self.assertIn('Campaign started for', components)
+        self.assertIn(
+            'approved priyanka_birthday_offer template in en_US', components
+        )
         self.assertNotIn('Campaign sent to', components)
 
     def test_vercel_and_environment_have_no_cron_dependency(self):
@@ -936,6 +1248,44 @@ class CampaignWebhookStatusTests(unittest.TestCase):
         self.assertEqual(failed_recipient.status, 'failed')
         self.assertLessEqual(len(failed_recipient.error_code), 100)
         self.assertLessEqual(len(failed_recipient.error_message), 500)
+
+    def test_webhook_status_tracking_is_template_agnostic(self):
+        for campaign_type in ('general', 'birthday'):
+            with self.subTest(campaign_type=campaign_type):
+                campaign = FakeCampaign(2, campaign_type=campaign_type)
+                delivered = FakeRecipient(1, campaign)
+                delivered.status = 'accepted'
+                delivered.meta_message_id = f'wamid.{campaign_type}.delivered'
+                delivered_query = self.Query(delivered)
+                with patch.object(
+                    campaign_wa,
+                    'CampaignWhatsAppRecipient',
+                    SimpleNamespace(objects=delivered_query),
+                ), patch.object(campaign_wa, 'refresh_campaign_aggregates'):
+                    self.assertTrue(campaign_wa.update_campaign_recipient_status(
+                        delivered.meta_message_id, 'sent'
+                    ))
+                    self.assertTrue(campaign_wa.update_campaign_recipient_status(
+                        delivered.meta_message_id, 'delivered'
+                    ))
+                    self.assertTrue(campaign_wa.update_campaign_recipient_status(
+                        delivered.meta_message_id, 'read'
+                    ))
+                self.assertEqual(delivered.status, 'read')
+
+                failed = FakeRecipient(2, campaign)
+                failed.status = 'accepted'
+                failed.meta_message_id = f'wamid.{campaign_type}.failed'
+                failed_query = self.Query(failed)
+                with patch.object(
+                    campaign_wa,
+                    'CampaignWhatsAppRecipient',
+                    SimpleNamespace(objects=failed_query),
+                ), patch.object(campaign_wa, 'refresh_campaign_aggregates'):
+                    self.assertTrue(campaign_wa.update_campaign_recipient_status(
+                        failed.meta_message_id, 'failed', '131049'
+                    ))
+                self.assertEqual(failed.status, 'failed')
 
 
 if __name__ == '__main__':

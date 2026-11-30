@@ -1,7 +1,10 @@
 import { apiGet, apiPost, apiPostForm } from './api';
 
-export const CAMPAIGN_TEMPLATE_NAME = 'priyanka_promotional_offer';
 export const CAMPAIGN_TEMPLATE_LANGUAGE = 'en_US';
+export const CAMPAIGN_TEMPLATE_NAMES = Object.freeze({
+  general: 'priyanka_promotional_offer',
+  birthday: 'priyanka_birthday_offer',
+});
 export const MAX_CAMPAIGN_IMAGE_BYTES = 3 * 1024 * 1024;
 
 export const normalizeCampaignPhone = (value) => {
@@ -67,6 +70,10 @@ export const createQueuedCampaign = async ({
   if (!globalThis.crypto?.randomUUID) {
     throw new Error('This browser cannot create a secure campaign request ID.');
   }
+  const templateName = CAMPAIGN_TEMPLATE_NAMES[campaignType];
+  if (!templateName) {
+    throw new Error('This campaign type is not supported.');
+  }
   const requestId = globalThis.crypto.randomUUID();
   const response = await apiPost('/api/campaigns/send', {
     name,
@@ -76,7 +83,7 @@ export const createQueuedCampaign = async ({
     campaign_type: campaignType,
     delivery_method: 'api',
     request_id: requestId,
-    template_name: CAMPAIGN_TEMPLATE_NAME,
+    template_name: templateName,
     language: CAMPAIGN_TEMPLATE_LANGUAGE,
     media_asset_id: mediaAssetId,
   }, {

@@ -213,7 +213,7 @@ const BirthdayCampaign = ({ onCampaignSent }) => {
               required
             />
             <small className="campaign-help-text">
-              WhatsApp sends the approved priyanka_promotional_offer template in en_US.
+              WhatsApp sends the approved priyanka_birthday_offer template in en_US.
             </small>
           </div>
         </div>
