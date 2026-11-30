@@ -51,7 +51,6 @@ def render_invoice_html(
     invoice_data,
     show_actions=False,
     download_url=None,
-    show_whatsapp_action=True,
     show_download_action=True,
 ):
     """
@@ -61,7 +60,6 @@ def render_invoice_html(
         invoice_data: Dictionary containing invoice information
         show_actions: Whether to show action buttons (True for viewing, False for PDF)
         download_url: Optional URL for downloading PDF (for public invoice views)
-        show_whatsapp_action: Whether to show the legacy WhatsApp action
         show_download_action: Whether to show the PDF action
 
     Returns:
@@ -81,7 +79,6 @@ def render_invoice_html(
         signature=invoice_data.get('signature'),
         show_actions=show_actions,
         download_url=download_url,
-        show_whatsapp_action=show_whatsapp_action,
         show_download_action=show_download_action,
     )
 

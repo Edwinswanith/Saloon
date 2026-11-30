@@ -251,6 +251,7 @@ class InvoicePublicShareEndToEndTests(unittest.TestCase):
         view = self.client.get(f'/i/{button_code}')
         self.assertEqual(view.status_code, 200)
         self.assertIn(invoice.invoice_number.encode(), view.data)
+        self.assertNotIn(b'Send via WhatsApp', view.data)
         self.assertIn(b'Save Invoice as PDF', view.data)
 
         pdf = self.client.get(f'/i/{button_code}/pdf')
@@ -297,6 +298,7 @@ class InvoicePublicShareEndToEndTests(unittest.TestCase):
 
         public_html = self.client.get('/i/Public01')
         self.assertEqual(public_html.status_code, 200)
+        self.assertNotIn(b'Send via WhatsApp', public_html.data)
         self.assertIn(b'Save Invoice as PDF', public_html.data)
 
     def test_react_invoice_ui_has_no_legacy_distribution_actions(self):

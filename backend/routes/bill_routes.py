@@ -2802,7 +2802,6 @@ def get_invoice_html(bill_id, current_user=None):
         html_content = render_invoice_html(
             invoice_data,
             show_actions=True,
-            show_whatsapp_action=False,
             show_download_action=False,
         )
         return html_content, 200, {'Content-Type': 'text/html; charset=utf-8'}
