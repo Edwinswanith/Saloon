@@ -599,57 +599,6 @@
   color: #059669;
 }
 
-/* Modal Actions */
-.bh-modal-actions {
-  display: flex;
-  gap: 10px;
-  padding: 16px 20px;
-  border-top: 1px solid var(--border-light);
-  background: var(--surface-secondary);
-  flex-shrink: 0;
-}
-
-.bh-action-btn {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  padding: 12px 16px;
-  border: none;
-  border-radius: 8px;
-  font-size: 14px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: all 0.15s;
-  min-height: 44px;
-}
-
-.bh-btn-whatsapp {
-  background: #25d366;
-  color: #fff;
-}
-
-.bh-btn-whatsapp:hover:not(:disabled) {
-  background: #1fb855;
-}
-
-.bh-btn-whatsapp:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-.bh-btn-download {
-  background: var(--surface-primary);
-  color: var(--text-secondary);
-  border: 1px solid var(--border-medium);
-}
-
-.bh-btn-download:hover {
-  border-color: var(--primary-700);
-  color: var(--primary-700);
-}
-
 /* ============================================================================
    TABLET (769px - 1024px)
    ============================================================================ */
@@ -718,9 +667,6 @@
     padding: 12px;
   }
 
-  .bh-modal-actions {
-    padding: 14px 18px;
-  }
 }
 
 /* ============================================================================
@@ -870,18 +816,6 @@
     font-size: 13px;
   }
 
-  /* Actions stack vertically */
-  .bh-modal-actions {
-    flex-direction: column;
-    padding: 12px 16px;
-    gap: 8px;
-  }
-
-  .bh-action-btn {
-    min-height: 48px;
-    font-size: 15px;
-  }
-
   .bh-amount-row {
     font-size: 13px;
   }
@@ -975,9 +909,6 @@
     font-size: 11px;
   }
 
-  .bh-modal-actions {
-    padding: 10px 14px;
-  }
 }
 
 /* ============================================================================
@@ -1001,12 +932,4 @@
     padding: 12px 16px;
   }
 
-  .bh-modal-actions {
-    flex-direction: row;
-    padding: 10px 16px;
-  }
-
-  .bh-action-btn {
-    min-height: 40px;
-  }
 }

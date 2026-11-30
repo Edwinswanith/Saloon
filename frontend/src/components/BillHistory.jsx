@@ -2,34 +2,20 @@ import React, { useState, useEffect, useCallback } from 'react'
 import {
   FaSearch,
   FaTimes,
-  FaWhatsapp,
   FaReceipt,
   FaUser,
   FaPhone,
   FaCalendarAlt,
   FaMoneyBillWave,
 } from 'react-icons/fa'
-import { apiGet, apiPost } from '../utils/api'
-import { PUBLIC_BASE_URL } from '../config'
+import { apiGet } from '../utils/api'
 import { formatLocalDate } from '../utils/dateUtils'
 import { useAuth } from '../contexts/AuthContext'
-import { useBusiness } from '../contexts/BusinessContext'
-import toast from 'react-hot-toast'
 import './BillHistory.css'
 import ClassicDatePicker from './shared/ClassicDatePicker'
 
-const BRANCH_INFO = {
-  'Main Road': { phone: '044-22520395, 044-66126131' },
-  'EB': { phone: '044-22521064, 044-43531642' },
-  'Madanandapuram': { phone: '044-48645868' },
-  'Kolapakkam': { phone: '044-49504722' },
-  'Kovur': { phone: '9500186074' },
-  'DLF': { phone: '044-48543022, 9840192264' },
-}
-
 const BillHistory = () => {
   const { currentBranch, user } = useAuth()
-  const { businessName: configuredBusinessName } = useBusiness()
   const isStaff = user?.role === 'staff'
   const [bills, setBills] = useState([])
   const [loading, setLoading] = useState(true)
@@ -41,7 +27,6 @@ const BillHistory = () => {
   const [selectedBill, setSelectedBill] = useState(null)
   const [billDetails, setBillDetails] = useState(null)
   const [loadingDetails, setLoadingDetails] = useState(false)
-  const [sendingWhatsApp, setSendingWhatsApp] = useState(false)
   const [pagination, setPagination] = useState({ page: 1, pages: 0, total: 0 })
 
   const getDateRange = useCallback(() => {
@@ -218,67 +203,6 @@ const BillHistory = () => {
     }
     return () => { document.body.style.overflow = '' }
   }, [selectedBill])
-
-  const handleSendWhatsApp = async () => {
-    const details = billDetails || selectedBill
-    if (!details) return
-
-    const mobile = details.customer_mobile
-    if (!mobile) {
-      toast.error('No mobile number available for this customer')
-      return
-    }
-
-    setSendingWhatsApp(true)
-    try {
-      let phoneNumber = mobile.replace(/[^0-9]/g, '')
-      if (phoneNumber.length === 10) phoneNumber = '91' + phoneNumber
-
-      const customerName = details.customer_name || 'Customer'
-      const businessName = configuredBusinessName || 'Priyanka Nature Cure'
-      const supportPhone = '8095851126'
-      const feedbackLink = `${PUBLIC_BASE_URL}/feedback`
-
-      let signoffPhone = '+91 xyz'
-      if (currentBranch?.name) {
-        const branchKey = Object.keys(BRANCH_INFO).find(
-          (key) => key.toLowerCase() === currentBranch.name.trim().toLowerCase()
-        )
-        if (branchKey && BRANCH_INFO[branchKey]?.phone) {
-          signoffPhone = BRANCH_INFO[branchKey].phone.split(',')[0].trim()
-          if (signoffPhone.match(/^\d{10}$/)) signoffPhone = `+91 ${signoffPhone}`
-        }
-      }
-
-      let invoiceLink = ''
-      try {
-        const res = await apiPost(`/api/bills/${details.id}/share-link`)
-        if (res.ok) {
-          const data = await res.json()
-          invoiceLink = `${PUBLIC_BASE_URL}/i/${data.share_code}/pdf`
-        }
-      } catch {
-        // Continue without link
-      }
-
-      let message = `Dear ${customerName},\n\n`
-      message += `Thank you for visiting *${businessName}*!\n\n`
-      message += `View your *invoice* here:\n\n`
-      if (invoiceLink) message += `${invoiceLink}\n\n`
-      message += `Need help or want to book your next visit? Call or WhatsApp us at *${supportPhone}*\n\n`
-      message += `We'd love to hear from you! Share your *feedback* here:\n\n`
-      message += `${feedbackLink}\n\n`
-      message += `Thanks\n${businessName}\n${signoffPhone}`
-
-      const whatsappUrl = `https://wa.me/${phoneNumber}?text=${encodeURIComponent(message)}`
-      window.open(whatsappUrl, '_blank', 'noopener,noreferrer')
-      toast.success('WhatsApp opened')
-    } catch {
-      toast.error('Failed to generate WhatsApp link')
-    } finally {
-      setSendingWhatsApp(false)
-    }
-  }
 
   const getPaymentBadgeClass = (mode) => {
     switch (mode?.toLowerCase()) {
@@ -567,19 +491,6 @@ const BillHistory = () => {
               )}
             </div>
 
-            {!loadingDetails && (
-              <div className="bh-modal-actions">
-                <button
-                  className="bh-action-btn bh-btn-whatsapp"
-                  onClick={handleSendWhatsApp}
-                  disabled={sendingWhatsApp || !(billDetails || selectedBill)?.customer_mobile}
-                  title={!(billDetails || selectedBill)?.customer_mobile ? 'No mobile number available' : ''}
-                >
-                  <FaWhatsapp />
-                  {sendingWhatsApp ? 'Sending...' : 'Send via WhatsApp'}
-                </button>
-              </div>
-            )}
           </div>
         </div>
       )}

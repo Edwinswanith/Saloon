@@ -2,6 +2,7 @@
 import json
 import os
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -519,6 +520,27 @@ class InvoiceWhatsAppTests(unittest.TestCase):
             ENV['META_WA_WEBHOOK_VERIFY_TOKEN'],
         ):
             self.assertNotIn(forbidden, serialized)
+
+
+class InvoiceFrontendContractTests(unittest.TestCase):
+    def test_bill_history_has_no_manual_invoice_whatsapp_send(self):
+        root = Path(__file__).resolve().parents[1]
+        bill_history = (
+            root / 'frontend' / 'src' / 'components' / 'BillHistory.jsx'
+        ).read_text(encoding='utf-8')
+        signature_section = (
+            root / 'frontend' / 'src' / 'components' / 'SignatureSection.jsx'
+        ).read_text(encoding='utf-8')
+
+        for forbidden in (
+            'Send via WhatsApp',
+            'handleSendWhatsApp',
+            'sendingWhatsApp',
+            'wa.me',
+        ):
+            self.assertNotIn(forbidden, bill_history)
+        self.assertIn('notifyInvoiceWhatsAppResult', signature_section)
+        self.assertIn('/signature', signature_section)
 
 
 if __name__ == '__main__':
