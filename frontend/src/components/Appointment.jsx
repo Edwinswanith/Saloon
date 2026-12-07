@@ -87,24 +87,13 @@ const Appointment = ({ setActivePage }) => {
 
   useEffect(() => {
     fetchStaff()
-  }, [])
+  }, [currentBranch])
 
   useEffect(() => {
     if (fromDate && toDate) {
       fetchAppointments()
     }
   }, [fromDate, toDate, selectedStaff, currentBranch, activeView])
-
-  // Listen for branch changes
-  useEffect(() => {
-    const handleBranchChange = () => {
-      fetchStaff()
-      fetchAppointments()
-    }
-    
-    window.addEventListener('branchChanged', handleBranchChange)
-    return () => window.removeEventListener('branchChanged', handleBranchChange)
-  }, [])
 
   const fetchStaff = async () => {
     try {

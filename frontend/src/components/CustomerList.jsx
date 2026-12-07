@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useRef } from 'react'
 import { FaBan, FaCheckSquare, FaClipboard, FaEdit, FaTrash, FaTimes } from 'react-icons/fa'
 import './CustomerList.css'
 import { API_BASE_URL } from '../config'
@@ -52,7 +52,10 @@ const WHATSAPP_CONSENT_SOURCE_OPTIONS = [
 
 const CustomerList = () => {
   const { currentBranch, user } = useAuth()
+  const branchKey = currentBranch?.isAll ? 'all' : (currentBranch?.id || '')
+  const previousBranchKeyRef = useRef(branchKey)
   const [searchQuery, setSearchQuery] = useState('')
+  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('')
   const [currentPage, setCurrentPage] = useState(1)
   const [customers, setCustomers] = useState([])
   const [loading, setLoading] = useState(true)
@@ -99,23 +102,28 @@ const CustomerList = () => {
   })
 
   useEffect(() => {
-    fetchCustomers()
-  }, [currentPage, searchQuery, currentBranch, filters])
+    const timeoutId = window.setTimeout(() => {
+      setCurrentPage(1)
+      setDebouncedSearchQuery(searchQuery.trim())
+    }, 350)
+
+    return () => window.clearTimeout(timeoutId)
+  }, [searchQuery])
 
   useEffect(() => {
-    setSelectedCustomerIds(new Set())
-  }, [currentBranch])
+    const branchChanged = previousBranchKeyRef.current !== branchKey
+    previousBranchKeyRef.current = branchKey
 
-  // Listen for branch changes
-  useEffect(() => {
-    const handleBranchChange = () => {
-      setCurrentPage(1) // Reset to first page
-      fetchCustomers()
+    if (branchChanged) {
+      setSelectedCustomerIds(new Set())
+      if (currentPage !== 1) {
+        setCurrentPage(1)
+        return
+      }
     }
-    
-    window.addEventListener('branchChanged', handleBranchChange)
-    return () => window.removeEventListener('branchChanged', handleBranchChange)
-  }, [])
+
+    fetchCustomers()
+  }, [currentPage, debouncedSearchQuery, branchKey, filters])
 
   const fetchCustomers = async () => {
     try {
@@ -124,8 +132,8 @@ const CustomerList = () => {
         page: currentPage.toString(),
         per_page: '10',
       })
-      if (searchQuery) {
-        params.append('search', searchQuery)
+      if (debouncedSearchQuery) {
+        params.append('search', debouncedSearchQuery)
       }
       if (filters.source) {
         params.append('source', filters.source)
@@ -176,7 +184,6 @@ const CustomerList = () => {
 
   const handleSearch = (e) => {
     setSearchQuery(e.target.value)
-    setCurrentPage(1) // Reset to first page on search
   }
 
   const canManageWhatsappConsent = user?.role === 'owner' || user?.role === 'manager'

@@ -17,7 +17,10 @@ from utils.approval_codes import hash_approval_code, is_code_expired, can_use_co
 from utils.invoice_whatsapp import (
     INVOICE_NOTIFICATION_TYPE,
     ensure_invoice_share_code,
+    get_invoice_notification_result,
     mark_invoice_shared,
+    process_queued_invoice_whatsapp,
+    queue_paid_invoice_whatsapp,
     try_send_paid_invoice_whatsapp,
 )
 from utils.customer_followup import mark_return_for_finalized_invoice
@@ -569,6 +572,10 @@ def _build_invoice_data(bill):
         data['signature'] = _signature_block(invoice)
         data['acknowledgment_statement'] = ACK_STATEMENT_TEXT.get(SIGNATURE_ACK_VERSION)
         data['acknowledgment_version'] = SIGNATURE_ACK_VERSION
+        if invoice.invoice_status == 'finalized':
+            whatsapp_result = get_invoice_notification_result(invoice)
+            if whatsapp_result is not None:
+                data['whatsapp_invoice'] = whatsapp_result
     else:
         data['signature'] = None
 
@@ -2416,7 +2423,7 @@ def get_bill_signature(id, current_user=None):
 
         checked_out_by_name = _staff_display_name(bill.checked_out_by)
 
-        return jsonify({
+        result = {
             'invoice_status': invoice.invoice_status,
             'signature_status': invoice.signature_status,
             'pdf_status': invoice.pdf_status,
@@ -2426,7 +2433,11 @@ def get_bill_signature(id, current_user=None):
             'checked_out_by': checked_out_by_name,
             'acknowledgment_statement': ACK_STATEMENT_TEXT.get(SIGNATURE_ACK_VERSION),
             'acknowledgment_version': SIGNATURE_ACK_VERSION,
-        })
+        }
+        whatsapp_result = get_invoice_notification_result(invoice)
+        if whatsapp_result is not None:
+            result['whatsapp_invoice'] = whatsapp_result
+        return jsonify(result)
     except Bill.DoesNotExist:
         return jsonify({'error': 'Bill not found'}), 404
     except Exception as e:
@@ -2489,7 +2500,7 @@ def submit_bill_signature(id, current_user=None):
         if invoice.invoice_status == 'finalized':
             if invoice.finalize_idempotency_key == idempotency_key:
                 if invoice.finalize_request_hash == request_hash:
-                    return jsonify(_finalize_result(invoice))  # genuine safe replay
+                    return jsonify(_finalize_result_with_whatsapp(invoice, bill))
                 return jsonify({'error': 'idempotency_key_reused_with_different_payload'}), 409
             return jsonify({
                 'error': 'already_finalized',
@@ -2543,7 +2554,7 @@ def submit_bill_signature(id, current_user=None):
         if matched == 0:
             invoice.reload()
             if invoice.invoice_status == 'finalized' and invoice.finalize_idempotency_key == idempotency_key:
-                return jsonify(_finalize_result(invoice))
+                return jsonify(_finalize_result_with_whatsapp(invoice, bill))
             return jsonify({
                 'error': 'already_finalized',
                 **_finalize_result(invoice),
@@ -2604,15 +2615,39 @@ def _finalize_result(invoice):
 
 
 def _finalize_result_with_whatsapp(invoice, bill):
-    """Attach a sanitized send result without allowing messaging to fail billing."""
+    """Durably queue the notification without delaying invoice finalization."""
     result = _finalize_result(invoice)
     try:
-        whatsapp_result = try_send_paid_invoice_whatsapp(invoice, bill)
+        whatsapp_result = queue_paid_invoice_whatsapp(invoice, bill)
     except Exception:
         whatsapp_result = {'status': 'failed', 'error_code': 'internal_error'}
     if whatsapp_result is not None:
         result['whatsapp_invoice'] = whatsapp_result
     return result
+
+
+@bill_bp.route('/bills/<bill_id>/whatsapp-invoice/process', methods=['POST'])
+@require_auth
+def process_invoice_whatsapp(bill_id, current_user=None):
+    """Process one branch-scoped durable invoice job after finalization."""
+    try:
+        bill = _get_scoped_invoice_bill(bill_id, current_user)
+        invoice = Invoice.objects(bill=bill.id).first()
+        if not invoice:
+            return jsonify({'error': 'Invoice not found for this bill'}), 404
+        if invoice.invoice_status != 'finalized':
+            return jsonify({'error': 'invoice_not_finalized'}), 409
+
+        result = process_queued_invoice_whatsapp(invoice, bill)
+        if result is None:
+            return jsonify({'error': 'invoice_whatsapp_notifications_disabled'}), 403
+        return jsonify({'whatsapp_invoice': result}), (
+            202 if result.get('status') in ('pending', 'processing') else 200
+        )
+    except Bill.DoesNotExist:
+        return jsonify({'error': 'Bill not found'}), 404
+    except Exception:
+        return jsonify({'error': 'invoice_whatsapp_processing_failed'}), 500
 
 
 def _get_scoped_invoice_bill(bill_id, current_user):

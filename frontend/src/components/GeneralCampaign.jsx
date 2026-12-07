@@ -1,15 +1,14 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { FaCheck, FaImage, FaPaperPlane, FaSearch, FaTimes, FaUsers } from 'react-icons/fa';
-import { apiGet } from '../utils/api';
 import {
   MAX_CAMPAIGN_IMAGE_BYTES,
-  analyzeCampaignSelection,
   createQueuedCampaign,
-  normalizeCampaignPhone,
   uploadCampaignImage,
 } from '../utils/campaignQueue';
 import { showError, showSuccess } from '../utils/toast.jsx';
 import { useAuth } from '../contexts/AuthContext';
+import useCampaignAudience from '../hooks/useCampaignAudience';
+import CampaignCustomerList from './CampaignCustomerList';
 import CompactSelect from './shared/CompactSelect';
 
 const FILTER_TYPE_OPTIONS = [
@@ -31,35 +30,54 @@ const GeneralCampaign = ({ onCampaignSent }) => {
   const [imageFile, setImageFile] = useState(null);
   const [imagePreview, setImagePreview] = useState('');
   const [filterType, setFilterType] = useState('all');
-  const [customerSearch, setCustomerSearch] = useState('');
-  const [customers, setCustomers] = useState([]);
-  const [selectedCustomers, setSelectedCustomers] = useState(new Set());
-  const [loadingCustomers, setLoadingCustomers] = useState(false);
   const [sending, setSending] = useState(false);
   const [showConfirmModal, setShowConfirmModal] = useState(false);
 
+  const buildAudienceEndpoint = useCallback(({
+    page, perPage, search, includeSummary,
+  }) => {
+    const params = new URLSearchParams({
+      filter: filterType,
+      page: String(page),
+      per_page: String(perPage),
+      include_summary: String(includeSummary),
+    });
+    if (search) params.set('search', search);
+    return `/api/campaigns/customers?${params.toString()}`;
+  }, [filterType]);
+
+  const branchKey = currentBranch
+    ? (currentBranch.id || (currentBranch.isAll ? 'all' : 'selected'))
+    : '';
+  const audienceState = useCampaignAudience({
+    sourceKey: branchKey ? `${branchKey}:${filterType}` : '',
+    buildEndpoint: buildAudienceEndpoint,
+  });
+  const {
+    audience,
+    audienceError,
+    customerSearch,
+    customers,
+    debouncedSearch,
+    excludedCustomerIds,
+    isCustomerSelected,
+    loadingCustomers,
+    page,
+    pagination,
+    resetSelection,
+    selectedCustomerIds,
+    selection,
+    selectionMode,
+    selectAllConsented,
+    setCustomerSearch,
+    setPage,
+    toggleCustomer,
+    toggleSelectAll,
+  } = audienceState;
+
   useEffect(() => {
-    if (!filterType || !currentBranch) return;
-
-    const fetchCustomers = async () => {
-      try {
-        setLoadingCustomers(true);
-        const response = await apiGet(`/api/campaigns/customers?filter=${filterType}`);
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok) throw new Error(data.error || 'Failed to fetch customers');
-        const nextCustomers = data.customers || [];
-        setCustomers(nextCustomers);
-        setSelectedCustomers(new Set());
-      } catch (error) {
-        console.error('Error fetching customers:', error);
-        showError(error.message || 'Failed to load customers');
-      } finally {
-        setLoadingCustomers(false);
-      }
-    };
-
-    fetchCustomers();
-  }, [filterType, currentBranch]);
+    if (audienceError) showError(audienceError);
+  }, [audienceError]);
 
   const handleImageUpload = (event) => {
     const file = event.target.files?.[0];
@@ -83,35 +101,6 @@ const GeneralCampaign = ({ onCampaignSent }) => {
   const removeImage = () => {
     setImageFile(null);
     setImagePreview('');
-  };
-
-  const toggleCustomer = (customerId) => {
-    setSelectedCustomers(current => {
-      const next = new Set(current);
-      if (next.has(customerId)) next.delete(customerId);
-      else next.add(customerId);
-      return next;
-    });
-  };
-
-  const normalizedCustomerSearch = customerSearch.trim().toLowerCase();
-  const customerSearchDigits = customerSearch.replace(/\D/g, '');
-  const visibleCustomers = customers.filter(customer => {
-    if (!normalizedCustomerSearch) return true;
-    const name = String(customer.name || '').toLowerCase();
-    const mobile = String(customer.mobile || '').replace(/\D/g, '');
-    return name.includes(normalizedCustomerSearch)
-      || Boolean(customerSearchDigits && mobile.includes(customerSearchDigits));
-  });
-  const consentedCustomerIds = visibleCustomers
-    .filter(customer => customer.whatsapp_consent === true)
-    .map(customer => customer.id);
-  const allConsentedSelected = consentedCustomerIds.length > 0
-    && consentedCustomerIds.every(customerId => selectedCustomers.has(customerId));
-  const selection = analyzeCampaignSelection(customers, selectedCustomers);
-
-  const toggleSelectAll = () => {
-    setSelectedCustomers(allConsentedSelected ? new Set() : new Set(consentedCustomerIds));
   };
 
   const handleSend = () => {
@@ -146,9 +135,12 @@ const GeneralCampaign = ({ onCampaignSent }) => {
         name: campaignName.trim() || 'Untitled Campaign',
         messageText: messageText.trim(),
         filterType,
-        customerIds: Array.from(selectedCustomers),
+        customerIds: selectedCustomerIds,
         campaignType: 'general',
         mediaAssetId,
+        selectionMode,
+        selectionSearch: debouncedSearch,
+        excludedCustomerIds,
       });
       setShowConfirmModal(false);
       showSuccess(
@@ -157,7 +149,7 @@ const GeneralCampaign = ({ onCampaignSent }) => {
       setCampaignName('');
       setMessageText(buildGeneralNotes());
       removeImage();
-      setSelectedCustomers(new Set());
+      resetSelection();
       if (onCampaignSent) onCampaignSent(data);
     } catch (error) {
       console.error('Error starting campaign:', error);
@@ -251,57 +243,33 @@ const GeneralCampaign = ({ onCampaignSent }) => {
         </div>
 
         <div className="customers-summary">
-          <div className="summary-item"><FaUsers /><span>Showing: {visibleCustomers.length} of {customers.length}</span></div>
+          <div className="summary-item">
+            <FaUsers />
+            <span>
+              Showing: {pagination.from}-{pagination.to} of {pagination.total}
+            </span>
+          </div>
           <div className="summary-item"><FaCheck /><span>Selected: {selection.selected}</span></div>
           <div className="summary-item"><FaCheck /><span>Consented: {selection.consented}</span></div>
           <div className="summary-item selected"><FaPaperPlane /><span>Eligible: {selection.eligible}</span></div>
           <div className="summary-item"><span>No consent: {selection.excludedNoConsent}</span></div>
           <div className="summary-item"><span>Invalid phone: {selection.excludedInvalidPhone}</span></div>
+          <div className="summary-item campaign-audience-total">
+            Audience: {audience.total_count}
+          </div>
         </div>
 
-        {loadingCustomers ? (
-          <div className="loading-state">Loading customers...</div>
-        ) : (
-          <div className="customers-list-container">
-            <div className="customers-list-header">
-              <button type="button" onClick={toggleSelectAll} className="select-all-btn">
-                {allConsentedSelected ? 'Deselect All' : 'Select All Consented'}
-              </button>
-            </div>
-            <div className="customers-list">
-              {visibleCustomers.length === 0 && (
-                <div className="campaign-customer-search-empty">No customer matches this search.</div>
-              )}
-              {visibleCustomers.map(customer => {
-                const phoneValid = Boolean(normalizeCampaignPhone(customer.mobile));
-                return (
-                  <div
-                    key={customer.id}
-                    className={`customer-item ${selectedCustomers.has(customer.id) ? 'selected' : ''}`}
-                    onClick={() => toggleCustomer(customer.id)}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={selectedCustomers.has(customer.id)}
-                      onClick={event => event.stopPropagation()}
-                      onChange={() => toggleCustomer(customer.id)}
-                    />
-                    <div className="customer-info">
-                      <div className="customer-name">{customer.name}</div>
-                      <div className="customer-mobile">{customer.mobile}</div>
-                      {!customer.whatsapp_consent && (
-                        <span className="no-consent-badge">Excluded: No WhatsApp Consent</span>
-                      )}
-                      {customer.whatsapp_consent && !phoneValid && (
-                        <span className="invalid-phone-badge">Excluded: Invalid Phone</span>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
+        <CampaignCustomerList
+          customers={customers}
+          emptyMessage="No customer matches this search."
+          isCustomerSelected={isCustomerSelected}
+          loading={loadingCustomers}
+          onPageChange={setPage}
+          onToggleCustomer={toggleCustomer}
+          onToggleSelectAll={toggleSelectAll}
+          pagination={{ ...pagination, page }}
+          selectAllConsented={selectAllConsented}
+        />
       </div>
 
       <div className="campaign-section send-section">

@@ -2,12 +2,65 @@ from flask import Blueprint, request, jsonify
 from models import Appointment, Customer, Staff, Service, Bill
 from datetime import datetime, date, time, timedelta
 from mongoengine.errors import DoesNotExist, ValidationError
-from bson import ObjectId
+from bson import DBRef, ObjectId
 from mongoengine import Q
 from utils.branch_filter import apply_branch_scope, apply_branch_scope_to_match, get_selected_branch
 from utils.auth import require_auth
 
 appointment_bp = Blueprint('appointment', __name__)
+
+
+def _reference_id(value):
+    """Return an ObjectId without dereferencing a MongoEngine reference."""
+    if isinstance(value, DBRef):
+        return value.id
+    if isinstance(value, ObjectId):
+        return value
+    return getattr(value, 'id', None)
+
+
+def _load_appointment_reference_maps(appointments):
+    """Batch-load references used by appointment list and calendar responses."""
+    customer_ids = set()
+    staff_ids = set()
+    service_ids = set()
+
+    for appointment in appointments:
+        customer_id = _reference_id(appointment.customer)
+        staff_id = _reference_id(appointment.staff)
+        service_id = _reference_id(appointment.service)
+        if customer_id:
+            customer_ids.add(customer_id)
+        if staff_id:
+            staff_ids.add(staff_id)
+        if service_id:
+            service_ids.add(service_id)
+
+    customers = {
+        str(customer.id): customer
+        for customer in Customer.objects(id__in=list(customer_ids)).only(
+            'first_name', 'last_name', 'mobile'
+        )
+    } if customer_ids else {}
+    staff = {
+        str(member.id): member
+        for member in Staff.objects(id__in=list(staff_ids)).only(
+            'first_name', 'last_name'
+        )
+    } if staff_ids else {}
+    services = {
+        str(service.id): service
+        for service in Service.objects(id__in=list(service_ids)).only('name')
+    } if service_ids else {}
+
+    return customers, staff, services
+
+
+def _appointment_reference(appointment, field_name, reference_map):
+    reference_id = _reference_id(getattr(appointment, field_name))
+    if not reference_id:
+        return None, None
+    return reference_id, reference_map.get(str(reference_id))
 
 @appointment_bp.route('/appointments', methods=['GET'])
 @require_auth
@@ -70,24 +123,45 @@ def get_appointments(current_user=None):
         total = query.count()
         
         # Apply pagination
-        appointments = list(query.skip((page - 1) * per_page).limit(per_page))
+        appointments = list(
+            query.only(
+                'customer', 'staff', 'service', 'appointment_date',
+                'start_time', 'end_time', 'status', 'notes', 'created_at'
+            ).no_dereference().skip((page - 1) * per_page).limit(per_page)
+        )
+
+        customers, staff_members, services = _load_appointment_reference_maps(
+            appointments
+        )
 
         result = []
         for a in appointments:
             try:
-                service_name = None
-                if a.service:
-                    service_name = a.service.name
-                
+                customer_id, customer = _appointment_reference(
+                    a, 'customer', customers
+                )
+                staff_id_value, staff = _appointment_reference(
+                    a, 'staff', staff_members
+                )
+                service_id, service = _appointment_reference(
+                    a, 'service', services
+                )
+                if customer_id and customer is None:
+                    raise DoesNotExist('Referenced customer no longer exists')
+                if staff_id_value and staff is None:
+                    raise DoesNotExist('Referenced staff no longer exists')
+                if service_id and service is None:
+                    raise DoesNotExist('Referenced service no longer exists')
+
                 result.append({
                     'id': str(a.id),
-                    'customer_id': str(a.customer.id) if a.customer else None,
-                    'customer_name': f"{a.customer.first_name} {a.customer.last_name}" if a.customer else None,
-                    'customer_mobile': a.customer.mobile if a.customer else None,
-                    'staff_id': str(a.staff.id) if a.staff else None,
-                    'staff_name': f"{a.staff.first_name} {a.staff.last_name}" if a.staff else None,
-                    'service_id': str(a.service.id) if a.service else None,
-                    'service_name': service_name,
+                    'customer_id': str(customer_id) if customer_id else None,
+                    'customer_name': f"{customer.first_name} {customer.last_name}" if customer else None,
+                    'customer_mobile': customer.mobile if customer else None,
+                    'staff_id': str(staff_id_value) if staff_id_value else None,
+                    'staff_name': f"{staff.first_name} {staff.last_name}" if staff else None,
+                    'service_id': str(service_id) if service_id else None,
+                    'service_name': service.name if service else None,
                     'appointment_date': a.appointment_date.isoformat() if a.appointment_date else None,
                     'start_time': a.start_time if a.start_time else None,  # Already a string
                     'end_time': a.end_time if a.end_time else None,  # Already a string
@@ -280,8 +354,6 @@ def create_appointment(current_user=None):
             end_time = end_datetime.strftime('%H:%M:%S')
 
         # Check for conflicts
-        # Convert start_time to time object for comparison
-        start_time_obj = datetime.strptime(start_time, '%H:%M:%S').time()
         conflicts = Appointment.objects(
             staff=staff,
             appointment_date=appointment_date,
@@ -289,7 +361,7 @@ def create_appointment(current_user=None):
             status__in=['confirmed', 'completed']
         )
         
-        if conflicts.count() > 0:
+        if conflicts.only('id').first() is not None:
             error_msg = 'This time slot is already booked for the selected staff'
             print(f"[APPOINTMENT CREATE] Error: {error_msg}")
             response = jsonify({'error': error_msg})
@@ -308,17 +380,10 @@ def create_appointment(current_user=None):
             notes=data.get('notes')
         )
         
-        # Save appointment and verify it was actually persisted
+        # MongoEngine raises if persistence fails, so a second read is unnecessary.
         try:
             appointment.save()
             print(f"[APPOINTMENT CREATE] Appointment saved, ID: {appointment.id}")
-            
-            # Verify appointment was actually saved by reloading it
-            saved_appointment = Appointment.objects.get(id=appointment.id)
-            if not saved_appointment:
-                raise Exception("Appointment save verification failed: Appointment not found after save")
-            
-            print(f"[APPOINTMENT CREATE] Appointment verification successful: {saved_appointment.id}")
         except Exception as save_error:
             error_msg = f'Failed to save appointment: {str(save_error)}'
             print(f"[APPOINTMENT CREATE] Error: {error_msg}")
@@ -516,22 +581,41 @@ def get_calendar_view(current_user=None):
             except DoesNotExist:
                 pass
 
-        # Force evaluation by converting to list
-        appointments = list(query.order_by('appointment_date', 'start_time'))
+        appointments = list(
+            query.order_by('appointment_date', 'start_time').only(
+                'customer', 'staff', 'service', 'appointment_date',
+                'start_time', 'end_time', 'status', 'notes'
+            ).no_dereference()
+        )
+        customers, staff_members, services = _load_appointment_reference_maps(
+            appointments
+        )
 
         result_appointments = []
         for a in appointments:
             try:
-                service_name = None
-                if a.service:
-                    service_name = a.service.name
-                
+                customer_id, customer = _appointment_reference(
+                    a, 'customer', customers
+                )
+                staff_id_value, staff = _appointment_reference(
+                    a, 'staff', staff_members
+                )
+                service_id, service = _appointment_reference(
+                    a, 'service', services
+                )
+                if customer_id and customer is None:
+                    raise DoesNotExist('Referenced customer no longer exists')
+                if staff_id_value and staff is None:
+                    raise DoesNotExist('Referenced staff no longer exists')
+                if service_id and service is None:
+                    raise DoesNotExist('Referenced service no longer exists')
+
                 result_appointments.append({
                     'id': str(a.id),
-                    'customer_name': f"{a.customer.first_name} {a.customer.last_name}" if a.customer else None,
-                    'customer_mobile': a.customer.mobile if a.customer else None,
-                    'staff_name': f"{a.staff.first_name} {a.staff.last_name}" if a.staff else None,
-                    'service_name': service_name,
+                    'customer_name': f"{customer.first_name} {customer.last_name}" if customer else None,
+                    'customer_mobile': customer.mobile if customer else None,
+                    'staff_name': f"{staff.first_name} {staff.last_name}" if staff else None,
+                    'service_name': service.name if service else None,
                     'appointment_date': a.appointment_date.isoformat() if a.appointment_date else None,
                     'start_time': a.start_time if a.start_time else None,  # Already a string
                     'end_time': a.end_time if a.end_time else None,  # Already a string
@@ -593,11 +677,25 @@ def get_available_slots(current_user=None):
             return jsonify({'error': 'Staff does not belong to this branch'}), 403
 
         # Get existing appointments for this staff on this date - force evaluation
-        existing_appointments = list(Appointment.objects(
-            staff=staff,
-            appointment_date=target,
-            status__in=['confirmed', 'completed']
-        ).order_by('start_time'))
+        existing_appointments = list(
+            Appointment.objects(
+                staff=staff,
+                appointment_date=target,
+                status__in=['confirmed', 'completed']
+            ).only('start_time').no_dereference().order_by('start_time')
+        )
+        booked_intervals = []
+        for appointment in existing_appointments:
+            appointment_start = (
+                datetime.strptime(appointment.start_time, '%H:%M:%S').time()
+                if isinstance(appointment.start_time, str)
+                else appointment.start_time
+            )
+            appointment_end = (
+                datetime.combine(target, appointment_start)
+                + timedelta(minutes=service_duration)
+            ).time()
+            booked_intervals.append((appointment_start, appointment_end))
 
         # Define working hours (9 AM to 9 PM)
         work_start = time(9, 0)
@@ -612,14 +710,11 @@ def get_available_slots(current_user=None):
             slot_time = current_time.time()
 
             # Check if this slot conflicts with existing appointments
-            is_available = True
             slot_time_str = slot_time.strftime('%H:%M:%S')
-            for appt in existing_appointments:
-                appt_start = datetime.strptime(appt.start_time, '%H:%M:%S').time() if isinstance(appt.start_time, str) else appt.start_time
-                appt_end = (datetime.combine(target, appt_start) + timedelta(minutes=service_duration)).time()
-                if appt_start <= slot_time < appt_end:
-                    is_available = False
-                    break
+            is_available = not any(
+                appointment_start <= slot_time < appointment_end
+                for appointment_start, appointment_end in booked_intervals
+            )
 
             slots.append({
                 'time': slot_time_str,
@@ -683,19 +778,19 @@ def get_appointment_bill(appointment_id, current_user=None):
         appointment = Appointment.objects.get(id=appointment_id)
         
         # First, check for direct appointment reference (preferred method)
-        bills_with_reference = Bill.objects(
+        bill_with_reference = Bill.objects(
             appointment=appointment,
             is_deleted=False
-        ).order_by('-created_at')
+        ).order_by('-created_at').first()
         
-        if bills_with_reference:
+        if bill_with_reference:
             # Return the most recent bill (checked out or not)
             # Frontend can filter if needed
             return jsonify({
-                'bill_id': str(bills_with_reference[0].id),
-                'bill_number': bills_with_reference[0].bill_number,
-                'is_checked_out': (bills_with_reference[0].booking_status == 'service-completed' 
-                                  and bills_with_reference[0].payment_mode is not None)
+                'bill_id': str(bill_with_reference.id),
+                'bill_number': bill_with_reference.bill_number,
+                'is_checked_out': (bill_with_reference.booking_status == 'service-completed'
+                                  and bill_with_reference.payment_mode is not None)
             })
         
         # Fall back to legacy method: match by customer, date, and service
@@ -711,12 +806,14 @@ def get_appointment_bill(appointment_id, current_user=None):
         end_datetime = datetime.combine(appointment_date, datetime.max.time())
         
         # Find bills for this customer on this date
-        bills = Bill.objects(
-            customer=appointment.customer,
-            bill_date__gte=start_datetime,
-            bill_date__lte=end_datetime,
-            is_deleted=False
-        ).order_by('-bill_date')
+        bills = list(
+            Bill.objects(
+                customer=appointment.customer,
+                bill_date__gte=start_datetime,
+                bill_date__lte=end_datetime,
+                is_deleted=False
+            ).order_by('-bill_date')
+        )
         
         # If appointment has a service, try to match bills with that service
         if appointment.service:

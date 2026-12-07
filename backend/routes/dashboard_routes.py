@@ -119,49 +119,40 @@ def get_dashboard_stats(current_user=None):
             }
             apply_branch_scope_to_match(date_match, branch, current_user)
 
-            # Active bills: revenue, transactions, tax
-            active_match = {**date_match, "is_deleted": False}
             bills_pipeline = [
-                {"$match": active_match},
-                {"$group": {
-                    "_id": None,
-                    "total_revenue": {"$sum": "$final_amount"},
-                    "total_transactions": {"$sum": 1},
-                    "total_tax": {"$sum": {"$ifNull": ["$tax_amount", 0]}},
-                    "total_card_fee": {"$sum": {"$ifNull": ["$card_fee_amount", 0]}},
-                }}
-            ]
-
-            # Deleted bills: separate pipeline
-            deleted_match = {**date_match, "is_deleted": True}
-            deleted_pipeline = [
-                {"$match": deleted_match},
-                {"$group": {
-                    "_id": None,
-                    "deleted_count": {"$sum": 1},
-                    "deleted_amount": {"$sum": {"$ifNull": ["$final_amount", 0]}}
+                {"$match": date_match},
+                {"$facet": {
+                    "active": [
+                        {"$match": {"is_deleted": False}},
+                        {"$group": {
+                            "_id": None,
+                            "total_revenue": {"$sum": "$final_amount"},
+                            "total_transactions": {"$sum": 1},
+                            "total_tax": {"$sum": {"$ifNull": ["$tax_amount", 0]}},
+                            "total_card_fee": {"$sum": {"$ifNull": ["$card_fee_amount", 0]}},
+                        }},
+                    ],
+                    "deleted": [
+                        {"$match": {"is_deleted": True}},
+                        {"$group": {
+                            "_id": None,
+                            "deleted_count": {"$sum": 1},
+                            "deleted_amount": {"$sum": {"$ifNull": ["$final_amount", 0]}},
+                        }},
+                    ],
                 }}
             ]
 
             bills_result = list(Bill.objects.aggregate(bills_pipeline))
-            if bills_result:
-                total_revenue = bills_result[0].get('total_revenue', 0) or 0
-                total_transactions = bills_result[0].get('total_transactions', 0)
-                total_tax = bills_result[0].get('total_tax', 0) or 0
-                total_card_fee = bills_result[0].get('total_card_fee', 0) or 0
-            else:
-                total_revenue = 0
-                total_transactions = 0
-                total_tax = 0
-                total_card_fee = 0
-
-            deleted_result = list(Bill.objects.aggregate(deleted_pipeline))
-            if deleted_result:
-                deleted_bills_count = deleted_result[0].get('deleted_count', 0) or 0
-                deleted_bills_amount = deleted_result[0].get('deleted_amount', 0) or 0
-            else:
-                deleted_bills_count = 0
-                deleted_bills_amount = 0
+            facets = bills_result[0] if bills_result else {}
+            active_stats = (facets.get('active') or [{}])[0]
+            deleted_stats = (facets.get('deleted') or [{}])[0]
+            total_revenue = active_stats.get('total_revenue', 0) or 0
+            total_transactions = active_stats.get('total_transactions', 0) or 0
+            total_tax = active_stats.get('total_tax', 0) or 0
+            total_card_fee = active_stats.get('total_card_fee', 0) or 0
+            deleted_bills_count = deleted_stats.get('deleted_count', 0) or 0
+            deleted_bills_amount = deleted_stats.get('deleted_amount', 0) or 0
         except Exception as e:
             print(f"[DASHBOARD STATS] Error in bills aggregation: {str(e)}")
             print(f"[DASHBOARD STATS] Traceback: {traceback.format_exc()}")
@@ -208,37 +199,59 @@ def get_dashboard_stats(current_user=None):
         # Net profit
         net_profit = float(total_revenue) - float(total_expenses)
 
-        # Use .count() for other stats (efficient with indexes)
-        customers_query = Customer.objects.filter(merged_into=None)
-        customers_query = apply_branch_scope(customers_query, branch, current_user)
-        total_customers = customers_query.count()
-
-        new_customers_query = Customer.objects(
-            created_at__gte=start,
-            created_at__lte=end
-        ).filter(merged_into=None)
-        new_customers_query = apply_branch_scope(new_customers_query, branch, current_user)
-        new_customers = new_customers_query.count()
+        # Compute total and new customer counts in one database operation.
+        customer_match = {'merged_into': None}
+        apply_branch_scope_to_match(customer_match, branch, current_user)
+        customer_pipeline = [
+            {'$match': customer_match},
+            {'$group': {
+                '_id': None,
+                'total': {'$sum': 1},
+                'new': {'$sum': {'$cond': [
+                    {'$and': [
+                        {'$gte': ['$created_at', start]},
+                        {'$lte': ['$created_at', end]},
+                    ]},
+                    1,
+                    0,
+                ]}},
+            }},
+        ]
+        customer_result = list(Customer.objects.aggregate(customer_pipeline))
+        customer_stats = customer_result[0] if customer_result else {}
+        total_customers = customer_stats.get('total', 0) or 0
+        new_customers = customer_stats.get('new', 0) or 0
 
         staff_query = Staff.objects(status='active')
         staff_query = apply_branch_scope(staff_query, branch, current_user)
         active_staff = staff_query.count()
 
-        # Appointments stats with branch filter
-        appt_query = Appointment.objects(
-            appointment_date__gte=ist_start_date,
-            appointment_date__lte=ist_end_date
+        # Compute total and completed appointments in one database operation.
+        appointment_match = {
+            'appointment_date': {
+                '$gte': datetime.combine(ist_start_date, datetime.min.time()),
+                '$lte': datetime.combine(ist_end_date, datetime.max.time()),
+            }
+        }
+        apply_branch_scope_to_match(appointment_match, branch, current_user)
+        appointment_pipeline = [
+            {'$match': appointment_match},
+            {'$group': {
+                '_id': None,
+                'total': {'$sum': 1},
+                'completed': {'$sum': {'$cond': [
+                    {'$eq': ['$status', 'completed']},
+                    1,
+                    0,
+                ]}},
+            }},
+        ]
+        appointment_result = list(
+            Appointment.objects.aggregate(appointment_pipeline)
         )
-        appt_query = apply_branch_scope(appt_query, branch, current_user)
-        total_appointments = appt_query.count()
-
-        completed_appt_query = Appointment.objects(
-            appointment_date__gte=ist_start_date,
-            appointment_date__lte=ist_end_date,
-            status='completed'
-        )
-        completed_appt_query = apply_branch_scope(completed_appt_query, branch, current_user)
-        completed_appointments = completed_appt_query.count()
+        appointment_stats = appointment_result[0] if appointment_result else {}
+        total_appointments = appointment_stats.get('total', 0) or 0
+        completed_appointments = appointment_stats.get('completed', 0) or 0
 
         return jsonify({
             'date_range': {

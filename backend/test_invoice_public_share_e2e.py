@@ -1,6 +1,7 @@
 """Persisted end-to-end coverage for automatic invoice share links."""
 import os
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -227,7 +228,26 @@ class InvoicePublicShareEndToEndTests(unittest.TestCase):
 
         self.assertEqual(finalize.status_code, 200)
         result = finalize.get_json()['whatsapp_invoice']
-        self.assertEqual(result, {'status': 'accepted'})
+        self.assertEqual(result, {'status': 'pending'})
+        self.assertEqual(captured['message_posts'], 0)
+
+        with patch.object(
+            auth_utils,
+            'get_current_user',
+            return_value={'role': 'owner', 'user_id': '1'},
+        ), patch(
+            'utils.meta_whatsapp_service.requests.request',
+            side_effect=meta_request,
+        ):
+            processed = self.client.post(
+                f'/api/bills/{bill.id}/whatsapp-invoice/process',
+                json={},
+            )
+        self.assertEqual(processed.status_code, 200)
+        self.assertEqual(
+            processed.get_json()['whatsapp_invoice'],
+            {'status': 'accepted'},
+        )
         self.assertEqual(captured['message_posts'], 1)
         button_code = captured['url_button_parameter']
         self.assertRegex(button_code, r'^[A-Za-z0-9_-]{8}$')
@@ -282,6 +302,54 @@ class InvoicePublicShareEndToEndTests(unittest.TestCase):
         self.assertEqual(self.client.get('/i/Pending1').status_code, 409)
         self.assertEqual(self.client.get('/i/Pending1/pdf').status_code, 409)
 
+    def test_invoice_worker_claim_is_atomic_and_terminal_jobs_are_not_reclaimed(self):
+        invoice, bill = self._records(1006)
+        queued = invoice_wa.queue_paid_invoice_whatsapp(invoice, bill)
+        self.assertEqual(queued['status'], 'pending')
+        notification = WhatsAppInvoiceNotification.objects.get(invoice=invoice)
+
+        first, _lease_id = invoice_wa._claim_notification(notification.id)
+        second, second_lease = invoice_wa._claim_notification(notification.id)
+        self.assertIsNotNone(first)
+        self.assertEqual(first.status, 'processing')
+        self.assertIsNone(second)
+        self.assertIsNone(second_lease)
+
+        notification.reload()
+        notification.update(
+            set__status='accepted',
+            unset__worker_lease_id=True,
+            unset__worker_lease_expires_at=True,
+        )
+        third, third_lease = invoice_wa._claim_notification(notification.id)
+        self.assertIsNone(third)
+        self.assertIsNone(third_lease)
+
+    def test_invoice_processor_requires_authentication(self):
+        _invoice, bill = self._records(1008)
+        response = self.client.post(
+            f'/api/bills/{bill.id}/whatsapp-invoice/process',
+            json={},
+        )
+        self.assertEqual(response.status_code, 401)
+
+    def test_expired_processing_job_becomes_unknown_without_resend(self):
+        invoice, bill = self._records(1007)
+        invoice_wa.queue_paid_invoice_whatsapp(invoice, bill)
+        notification = WhatsAppInvoiceNotification.objects.get(invoice=invoice)
+        notification.update(
+            set__status='processing',
+            set__worker_lease_id='expired-lease',
+            set__worker_lease_expires_at=datetime.utcnow() - timedelta(seconds=1),
+        )
+
+        with patch.object(invoice_wa, 'MetaWhatsAppService') as service:
+            result = invoice_wa.process_queued_invoice_whatsapp(invoice, bill)
+        self.assertEqual(result['status'], 'unknown')
+        self.assertTrue(result['duplicate'])
+        self.assertEqual(result['error_code'], 'processing_lease_expired')
+        service.assert_not_called()
+
     def test_signed_finalization_triggers_automatic_whatsapp(self):
         invoice, bill = self._records(1005, finalized=False)
         with patch.object(
@@ -294,9 +362,9 @@ class InvoicePublicShareEndToEndTests(unittest.TestCase):
             return_value=('data:image/png;base64,c3ludGhldGlj', 'b' * 64),
         ), patch.object(
             bill_routes,
-            'try_send_paid_invoice_whatsapp',
-            return_value={'status': 'accepted'},
-        ) as send_invoice:
+            'queue_paid_invoice_whatsapp',
+            return_value={'status': 'pending'},
+        ) as queue_invoice:
             response = self.client.post(
                 f'/api/bills/{bill.id}/signature',
                 json={
@@ -310,8 +378,8 @@ class InvoicePublicShareEndToEndTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.get_json()['whatsapp_invoice'], {'status': 'accepted'})
-        send_invoice.assert_called_once()
+        self.assertEqual(response.get_json()['whatsapp_invoice'], {'status': 'pending'})
+        queue_invoice.assert_called_once()
         invoice.reload()
         self.assertEqual(invoice.invoice_status, 'finalized')
         self.assertEqual(invoice.signature_status, 'signed')
@@ -378,6 +446,11 @@ class InvoicePublicShareEndToEndTests(unittest.TestCase):
                 self.client.post(
                     f'/api/bills/{bill.id}/whatsapp-invoice/resend',
                     headers={**headers, 'Idempotency-Key': 'resend-branch-1004'},
+                ),
+                self.client.post(
+                    f'/api/bills/{bill.id}/whatsapp-invoice/process',
+                    headers=headers,
+                    json={},
                 ),
             ]
 

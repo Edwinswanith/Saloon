@@ -13,6 +13,8 @@ backend/myenv/
 
 # Dev-only
 .cursor/
+.vercel/
+.env*
 
 # Docker (Vercel uses serverless, not Docker)
 Dockerfile

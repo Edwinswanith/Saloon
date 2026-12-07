@@ -1,6 +1,7 @@
 """Paid-invoice WhatsApp notification tests with no external I/O."""
 import json
 import os
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -114,6 +115,27 @@ class InvoiceWhatsAppTests(unittest.TestCase):
         }
         return service
 
+    def _mock_durable_job(self, notification):
+        def claim(_notification_id):
+            notification.status = 'processing'
+            return notification, 'synthetic-lease'
+
+        def finish(current, _lease_id, *, status, **values):
+            current.status = status
+            for key, value in values.items():
+                setattr(current, key, value)
+            return current
+
+        self.enterContext(patch.object(
+            invoice_wa, '_get_notification', return_value=notification
+        ))
+        self.enterContext(patch.object(
+            invoice_wa, '_claim_notification', side_effect=claim
+        ))
+        self.enterContext(patch.object(
+            invoice_wa, '_finish_claim', side_effect=finish
+        ))
+
     def test_feature_flag_off_performs_no_work(self):
         invoice, bill, _ = make_records()
         with patch.dict(os.environ, {'WHATSAPP_INVOICE_NOTIFICATIONS_ENABLED': 'false'}), patch.object(
@@ -123,6 +145,59 @@ class InvoiceWhatsAppTests(unittest.TestCase):
         self.assertIsNone(result)
         service.assert_not_called()
         share.assert_not_called()
+
+    def test_queue_persists_before_meta_and_performs_no_network_call(self):
+        invoice, bill, customer = make_records()
+        notification = FakeNotification(invoice, bill, customer)
+        with patch.object(
+            invoice_wa, '_reserve_notification', return_value=(notification, True)
+        ), patch.object(
+            invoice_wa, 'ensure_invoice_share_code', return_value='Share123'
+        ), patch.object(invoice_wa, 'MetaWhatsAppService') as service:
+            result = invoice_wa.queue_paid_invoice_whatsapp(invoice, bill)
+        self.assertEqual(result, {'status': 'pending'})
+        service.assert_not_called()
+
+    def test_queue_handoff_removes_meta_latency_from_finalization_path(self):
+        invoice, bill, customer = make_records()
+        queued_notification = FakeNotification(invoice, bill, customer)
+        with patch.object(
+            invoice_wa, '_reserve_notification', return_value=(queued_notification, True)
+        ), patch.object(
+            invoice_wa, 'ensure_invoice_share_code', return_value='Share123'
+        ):
+            started = time.perf_counter()
+            invoice_wa.queue_paid_invoice_whatsapp(invoice, bill)
+            queue_ms = (time.perf_counter() - started) * 1000
+
+        send_notification = FakeNotification(invoice, bill, customer)
+        self._mock_durable_job(send_notification)
+        service = self._service()
+        service.send_template.side_effect = lambda *args, **kwargs: (
+            time.sleep(0.05) or {
+                'message_id': 'wamid.synthetic.invoice',
+                'status': 'accepted',
+            }
+        )
+        with patch.object(
+            invoice_wa, '_reserve_notification', return_value=(send_notification, True)
+        ), patch.object(
+            invoice_wa, 'ensure_invoice_share_code', return_value='Share123'
+        ), patch.object(
+            invoice_wa, 'MetaWhatsAppService', return_value=service
+        ), patch.object(invoice_wa, '_record_lifecycle'), patch.object(
+            invoice_wa, 'mark_invoice_shared'
+        ):
+            started = time.perf_counter()
+            invoice_wa.try_send_paid_invoice_whatsapp(invoice, bill)
+            synchronous_ms = (time.perf_counter() - started) * 1000
+
+        print(
+            f'[PERF] invoice queue handoff={queue_ms:.3f}ms '
+            f'synchronous Meta path={synchronous_ms:.3f}ms'
+        )
+        self.assertLess(queue_ms, synchronous_ms)
+        self.assertGreaterEqual(synchronous_ms, 45)
 
     def test_demo_runtime_cannot_use_production_invoice_sender(self):
         invoice, bill, _ = make_records()
@@ -273,6 +348,7 @@ class InvoiceWhatsAppTests(unittest.TestCase):
     def test_finalized_paid_invoice_is_reserved_and_accepted(self):
         invoice, bill, customer = make_records()
         notification = FakeNotification(invoice, bill, customer)
+        self._mock_durable_job(notification)
         service = self._service()
         with patch.object(
             invoice_wa, '_reserve_notification', return_value=(notification, True)
@@ -299,6 +375,7 @@ class InvoiceWhatsAppTests(unittest.TestCase):
     def test_concurrent_reservation_allows_only_one_send(self):
         invoice, bill, customer = make_records()
         notification = FakeNotification(invoice, bill, customer)
+        self._mock_durable_job(notification)
         service = self._service()
         with patch.object(
             invoice_wa,
@@ -345,6 +422,7 @@ class InvoiceWhatsAppTests(unittest.TestCase):
     def test_unapproved_template_is_recorded_without_sending(self):
         invoice, bill, customer = make_records()
         notification = FakeNotification(invoice, bill, customer)
+        self._mock_durable_job(notification)
         service = self._service()
         service.get_templates.return_value = []
         with patch.object(
@@ -364,6 +442,7 @@ class InvoiceWhatsAppTests(unittest.TestCase):
     def test_failed_meta_send_is_recorded_without_raising(self):
         invoice, bill, customer = make_records()
         notification = FakeNotification(invoice, bill, customer)
+        self._mock_durable_job(notification)
         service = self._service()
         service.send_template.side_effect = MetaWhatsAppError(
             'synthetic failure', code='synthetic_meta_error'
@@ -382,13 +461,35 @@ class InvoiceWhatsAppTests(unittest.TestCase):
         })
         audit.assert_called_once_with(notification, 'invoice_whatsapp_failed')
 
+    def test_ambiguous_meta_send_is_unknown_and_never_reported_failed(self):
+        invoice, bill, customer = make_records()
+        notification = FakeNotification(invoice, bill, customer)
+        self._mock_durable_job(notification)
+        service = self._service()
+        service.send_template.side_effect = MetaWhatsAppError(
+            'synthetic timeout', code='network_error'
+        )
+        with patch.object(
+            invoice_wa, '_reserve_notification', return_value=(notification, True)
+        ), patch.object(
+            invoice_wa, 'ensure_invoice_share_code', return_value='Share123'
+        ), patch.object(
+            invoice_wa, 'MetaWhatsAppService', return_value=service
+        ), patch.object(invoice_wa, '_record_lifecycle') as audit:
+            result = invoice_wa.try_send_paid_invoice_whatsapp(invoice, bill)
+        self.assertEqual(result, {
+            'status': 'unknown',
+            'error_code': 'network_error',
+        })
+        audit.assert_called_once_with(notification, 'invoice_whatsapp_unknown')
+
     def test_finalization_response_survives_unexpected_notification_error(self):
         invoice, bill, _ = make_records()
         with patch.object(
             bill_routes, '_finalize_result', return_value={'success': True}
         ), patch.object(
             bill_routes,
-            'try_send_paid_invoice_whatsapp',
+            'queue_paid_invoice_whatsapp',
             side_effect=RuntimeError('must not escape'),
         ):
             result = bill_routes._finalize_result_with_whatsapp(invoice, bill)
@@ -504,6 +605,7 @@ class InvoiceWhatsAppTests(unittest.TestCase):
     def test_results_do_not_expose_credentials_or_customer_phone(self):
         invoice, bill, customer = make_records()
         notification = FakeNotification(invoice, bill, customer)
+        self._mock_durable_job(notification)
         service = self._service()
         with patch.object(
             invoice_wa, '_reserve_notification', return_value=(notification, True)

@@ -3,7 +3,7 @@ import math
 import os
 import re
 import secrets
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from mongoengine.errors import NotUniqueError
 from pymongo import ReturnDocument
@@ -23,6 +23,8 @@ INVOICE_TEMPLATE_NAME = 'priyanka_invoice_paid'
 INVOICE_TEMPLATE_LANGUAGE = 'en_US'
 STATUS_ORDER = ['pending', 'accepted', 'sent', 'delivered', 'read']
 SHARE_CODE_RE = re.compile(r'^[A-Za-z0-9_-]{8}$')
+INVOICE_JOB_LEASE_SECONDS = 120
+AMBIGUOUS_SEND_ERROR_CODES = {'network_error', 'invalid_response', 'missing_message_id'}
 
 
 class InvoiceWhatsAppEligibilityError(ValueError):
@@ -180,7 +182,7 @@ def _notification_result(notification, *, duplicate=False):
     result = {'status': notification.status}
     if duplicate:
         result['duplicate'] = True
-    if notification.status == 'failed' and notification.last_error_code:
+    if notification.status in ('failed', 'unknown') and notification.last_error_code:
         result['error_code'] = notification.last_error_code
     return result
 
@@ -256,14 +258,74 @@ def _mark_failed(notification, error_code):
     return _notification_result(notification)
 
 
-def try_send_paid_invoice_whatsapp(
+def _finish_claim(notification, lease_id, *, status, **values):
+    """Finish only the worker lease that owns this notification."""
+    now = datetime.utcnow()
+    update = {
+        'set__status': status,
+        'set__updated_at': now,
+        'unset__worker_lease_id': True,
+        'unset__worker_lease_expires_at': True,
+    }
+    update.update({f'set__{key}': value for key, value in values.items()})
+    finished = WhatsAppInvoiceNotification.objects(
+        id=notification.id,
+        status='processing',
+        worker_lease_id=lease_id,
+    ).modify(new=True, **update)
+    if finished:
+        return finished
+    latest = WhatsAppInvoiceNotification.objects(id=notification.id).first()
+    return latest or notification
+
+
+def _expire_stale_claim(notification_id):
+    """Fail closed after an interrupted send; never retry an ambiguous attempt."""
+    now = datetime.utcnow()
+    expired = WhatsAppInvoiceNotification.objects(
+        id=notification_id,
+        status='processing',
+        worker_lease_expires_at__lte=now,
+    ).modify(
+        new=True,
+        set__status='unknown',
+        set__last_error_code='processing_lease_expired',
+        set__updated_at=now,
+        unset__worker_lease_id=True,
+        unset__worker_lease_expires_at=True,
+    )
+    if expired:
+        _record_lifecycle(expired, 'invoice_whatsapp_unknown')
+    return expired
+
+
+def _claim_notification(notification_id):
+    _expire_stale_claim(notification_id)
+    now = datetime.utcnow()
+    lease_id = secrets.token_hex(16)
+    claimed = WhatsAppInvoiceNotification.objects(
+        id=notification_id,
+        status='pending',
+    ).modify(
+        new=True,
+        set__status='processing',
+        set__worker_lease_id=lease_id,
+        set__worker_lease_expires_at=now + timedelta(seconds=INVOICE_JOB_LEASE_SECONDS),
+        set__processing_started_at=now,
+        set__updated_at=now,
+        inc__worker_attempt_count=1,
+    )
+    return claimed, lease_id if claimed else None
+
+
+def queue_paid_invoice_whatsapp(
     invoice,
     bill,
     *,
     attempt_kind='automatic',
     idempotency_key='automatic',
 ):
-    """Reserve and attempt one send without ever raising into invoice finalization."""
+    """Persist a paid-invoice notification before any Meta network call."""
     if not _enabled('WHATSAPP_INVOICE_NOTIFICATIONS_ENABLED'):
         return None
     try:
@@ -289,9 +351,72 @@ def try_send_paid_invoice_whatsapp(
         )
     except Exception:
         return {'status': 'failed', 'error_code': 'reservation_failed'}
-    if not created:
-        return _notification_result(notification, duplicate=True)
+    return _notification_result(notification, duplicate=not created)
 
+
+def _get_notification(invoice, idempotency_key):
+    return WhatsAppInvoiceNotification.objects(
+        invoice=invoice,
+        notification_type=INVOICE_NOTIFICATION_TYPE,
+        idempotency_key=idempotency_key,
+    ).first()
+
+
+def get_invoice_notification_result(invoice, *, idempotency_key='automatic'):
+    """Return only the safe persisted delivery state used by CRM clients."""
+    notification = _get_notification(invoice, idempotency_key)
+    return _notification_result(notification) if notification else None
+
+
+def process_queued_invoice_whatsapp(
+    invoice,
+    bill,
+    *,
+    idempotency_key='automatic',
+):
+    """Claim and process one persisted invoice job without duplicate sends."""
+    notification = _get_notification(invoice, idempotency_key)
+    if not notification:
+        queued = queue_paid_invoice_whatsapp(
+            invoice,
+            bill,
+            idempotency_key=idempotency_key,
+        )
+        if queued is None or queued.get('status') != 'pending':
+            return queued
+        notification = _get_notification(invoice, idempotency_key)
+        if not notification:
+            return {'status': 'failed', 'error_code': 'reservation_failed'}
+
+    claimed, lease_id = _claim_notification(notification.id)
+    if not claimed:
+        latest = _get_notification(invoice, idempotency_key) or notification
+        return _notification_result(latest, duplicate=True)
+
+    try:
+        config = _notification_config()
+        eligible = _eligible_invoice(invoice, bill)
+        share_code = ensure_invoice_share_code(invoice)
+    except InvoiceWhatsAppEligibilityError as exc:
+        finished = _finish_claim(
+            claimed,
+            lease_id,
+            status='failed',
+            last_error_code=exc.code,
+        )
+        _record_lifecycle(finished, 'invoice_whatsapp_failed')
+        return _notification_result(finished)
+    except Exception:
+        finished = _finish_claim(
+            claimed,
+            lease_id,
+            status='failed',
+            last_error_code='preparation_failed',
+        )
+        _record_lifecycle(finished, 'invoice_whatsapp_failed')
+        return _notification_result(finished)
+
+    template_name, language = config
     try:
         service = MetaWhatsAppService(production=True)
         approved = any(
@@ -303,7 +428,34 @@ def try_send_paid_invoice_whatsapp(
             if isinstance(item, dict)
         )
         if not approved:
-            return _mark_failed(notification, 'template_not_approved')
+            finished = _finish_claim(
+                claimed,
+                lease_id,
+                status='failed',
+                last_error_code='template_not_approved',
+            )
+            _record_lifecycle(finished, 'invoice_whatsapp_failed')
+            return _notification_result(finished)
+    except MetaWhatsAppError as exc:
+        finished = _finish_claim(
+            claimed,
+            lease_id,
+            status='failed',
+            last_error_code=exc.code or 'template_check_failed',
+        )
+        _record_lifecycle(finished, 'invoice_whatsapp_failed')
+        return _notification_result(finished)
+    except Exception:
+        finished = _finish_claim(
+            claimed,
+            lease_id,
+            status='failed',
+            last_error_code='template_check_failed',
+        )
+        _record_lifecycle(finished, 'invoice_whatsapp_failed')
+        return _notification_result(finished)
+
+    try:
         result = service.send_template(
             eligible['phone'],
             template_name,
@@ -315,26 +467,71 @@ def try_send_paid_invoice_whatsapp(
             ],
             url_button_parameter=share_code,
         )
-        accepted_at = datetime.utcnow()
-        _set_notification(
-            notification,
-            status='accepted',
-            meta_message_id=result['message_id'],
-            waba_id=service.business_account_id,
-            phone_number_id=service.phone_number_id,
-            accepted_at=accepted_at,
-            last_error_code=None,
-        )
-        try:
-            mark_invoice_shared(invoice)
-        except Exception:
-            pass
-        _record_lifecycle(notification, 'invoice_whatsapp_accepted')
-        return _notification_result(notification)
     except MetaWhatsAppError as exc:
-        return _mark_failed(notification, exc.code or 'meta_error')
+        ambiguous = exc.code in AMBIGUOUS_SEND_ERROR_CODES
+        finished = _finish_claim(
+            claimed,
+            lease_id,
+            status='unknown' if ambiguous else 'failed',
+            last_error_code=exc.code or 'meta_error',
+        )
+        _record_lifecycle(
+            finished,
+            'invoice_whatsapp_unknown' if ambiguous else 'invoice_whatsapp_failed',
+        )
+        return _notification_result(finished)
     except Exception:
-        return _mark_failed(notification, 'internal_error')
+        finished = _finish_claim(
+            claimed,
+            lease_id,
+            status='unknown',
+            last_error_code='send_result_unknown',
+        )
+        _record_lifecycle(finished, 'invoice_whatsapp_unknown')
+        return _notification_result(finished)
+
+    accepted_at = datetime.utcnow()
+    finished = _finish_claim(
+        claimed,
+        lease_id,
+        status='accepted',
+        meta_message_id=result['message_id'],
+        waba_id=service.business_account_id,
+        phone_number_id=service.phone_number_id,
+        accepted_at=accepted_at,
+        last_error_code=None,
+    )
+    if getattr(finished, 'status', None) != 'accepted':
+        return _notification_result(finished)
+    try:
+        mark_invoice_shared(invoice)
+    except Exception:
+        pass
+    _record_lifecycle(finished, 'invoice_whatsapp_accepted')
+    return _notification_result(finished)
+
+
+def try_send_paid_invoice_whatsapp(
+    invoice,
+    bill,
+    *,
+    attempt_kind='automatic',
+    idempotency_key='automatic',
+):
+    """Backward-compatible one-call path built on the durable queue."""
+    queued = queue_paid_invoice_whatsapp(
+        invoice,
+        bill,
+        attempt_kind=attempt_kind,
+        idempotency_key=idempotency_key,
+    )
+    if queued is None or queued.get('status') != 'pending':
+        return queued
+    return process_queued_invoice_whatsapp(
+        invoice,
+        bill,
+        idempotency_key=idempotency_key,
+    )
 
 
 def update_invoice_notification_status(message_id, new_status, error_code='', *, account=None):

@@ -6,6 +6,7 @@ export const CAMPAIGN_TEMPLATE_NAMES = Object.freeze({
   birthday: 'priyanka_birthday_offer',
 });
 export const MAX_CAMPAIGN_IMAGE_BYTES = 3 * 1024 * 1024;
+export const CAMPAIGN_CUSTOMER_PAGE_SIZE = 100;
 
 export const normalizeCampaignPhone = (value) => {
   const raw = String(value || '').trim();
@@ -44,6 +45,48 @@ export const analyzeCampaignSelection = (customers, selectedCustomers) => {
   };
 };
 
+export const summarizeCampaignSelection = ({
+  audience,
+  selectAllConsented,
+  selectedCustomers,
+  excludedCustomers,
+}) => {
+  if (!selectAllConsented) {
+    return analyzeCampaignSelection(
+      Array.from(selectedCustomers.values()),
+      new Set(selectedCustomers.keys()),
+    );
+  }
+
+  let excludedEligible = 0;
+  let excludedInvalidPhone = 0;
+  excludedCustomers.forEach(customer => {
+    if (normalizeCampaignPhone(customer.mobile)) excludedEligible += 1;
+    else excludedInvalidPhone += 1;
+  });
+
+  const consented = Math.max(
+    0,
+    Number(audience.consented_count || 0) - excludedCustomers.size,
+  );
+  const eligible = Math.max(
+    0,
+    Number(audience.eligible_count || 0) - excludedEligible,
+  );
+  const invalidPhone = Math.max(
+    0,
+    Number(audience.invalid_phone_count || 0) - excludedInvalidPhone,
+  );
+  return {
+    selected: consented,
+    consented,
+    eligible,
+    excludedNoConsent: 0,
+    excludedInvalidPhone: invalidPhone,
+    excluded: invalidPhone,
+  };
+};
+
 const readJson = async (response) => {
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(data.error || 'Campaign request failed.');
@@ -66,6 +109,10 @@ export const createQueuedCampaign = async ({
   customerIds,
   campaignType,
   mediaAssetId,
+  selectionMode = 'explicit',
+  selectionSearch = '',
+  excludedCustomerIds = [],
+  birthdayMonth = null,
 }) => {
   if (!globalThis.crypto?.randomUUID) {
     throw new Error('This browser cannot create a secure campaign request ID.');
@@ -79,7 +126,13 @@ export const createQueuedCampaign = async ({
     name,
     message_text: messageText,
     filter_type: filterType,
-    customer_ids: customerIds,
+    customer_ids: selectionMode === 'explicit' ? customerIds : [],
+    selection_mode: selectionMode,
+    selection_search: selectionSearch,
+    excluded_customer_ids: selectionMode === 'all_consented'
+      ? excludedCustomerIds
+      : [],
+    birthday_month: birthdayMonth,
     campaign_type: campaignType,
     delivery_method: 'api',
     request_id: requestId,

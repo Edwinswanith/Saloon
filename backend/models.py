@@ -992,11 +992,18 @@ class WhatsAppInvoiceNotification(Document):
     status = StringField(
         required=True,
         max_length=20,
-        choices=['pending', 'accepted', 'sent', 'delivered', 'read', 'failed'],
+        choices=[
+            'pending', 'processing', 'accepted', 'sent', 'delivered', 'read',
+            'failed', 'unknown',
+        ],
         default='pending',
     )
     meta_message_id = StringField(max_length=200)
     attempt_count = IntField(default=1, min_value=1)
+    worker_attempt_count = IntField(default=0, min_value=0)
+    worker_lease_id = StringField(max_length=64)
+    worker_lease_expires_at = DateTimeField()
+    processing_started_at = DateTimeField()
     last_error_code = StringField(max_length=100)
     created_at = DateTimeField(default=datetime.utcnow)
     updated_at = DateTimeField(default=datetime.utcnow)

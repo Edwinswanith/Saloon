@@ -156,13 +156,10 @@ def block_demo_restricted_actions():
 
     return None
 
-# Initialize Redis cache (if available)
-try:
-    from utils.redis_cache import init_redis
-    init_redis()
-except Exception as e:
-    print(f"Warning: Redis initialization failed: {e}")
-    print("App will continue with in-memory cache fallback.")
+# Redis is initialized lazily by cached endpoints. Avoiding a network ping here
+# keeps unrelated requests and serverless cold starts independent of Redis.
+from utils.redis_cache import invalidate_cache_after_mutation
+app.after_request(invalidate_cache_after_mutation)
 
 # Register Jinja2 template filters for invoice rendering
 try:
@@ -188,48 +185,6 @@ from routes.feedback_routes import public_feedback_page, public_feedback_lookup,
 app.add_url_rule('/feedback', 'public_feedback_page', public_feedback_page, methods=['GET'])
 app.add_url_rule('/feedback/lookup', 'public_feedback_lookup', public_feedback_lookup, methods=['POST'])
 app.add_url_rule('/feedback/submit', 'public_feedback_submit', public_feedback_submit, methods=['POST'])
-
-# One-time migration: drop old global unique index on customers.mobile
-# (replaced with compound index on mobile+branch for multi-branch support)
-try:
-    from mongoengine.connection import get_db
-    db = get_db()
-    indexes = db.customers.index_information()
-    if 'mobile_1' in indexes:
-        db.customers.drop_index('mobile_1')
-        print("[MIGRATION] Dropped old global unique index 'mobile_1' on customers collection")
-    if 'referral_code_1' in indexes:
-        db.customers.drop_index('referral_code_1')
-        print("[MIGRATION] Dropped old unique index 'referral_code_1' on customers collection")
-    # Drop duplicate appointment index that conflicts with MongoEngine auto-index
-    appt_indexes = db.appointments.index_information()
-    if 'idx_appointments_staff_date_status_perf' in appt_indexes:
-        db.appointments.drop_index('idx_appointments_staff_date_status_perf')
-        print("[MIGRATION] Dropped duplicate index 'idx_appointments_staff_date_status_perf' on appointments collection")
-    # Drop global unique index on staffs.mobile so soft-deleted mobiles can be reused.
-    # Uniqueness is now enforced at the application layer against active staff only.
-    staff_indexes = db.staffs.index_information()
-    if 'mobile_1' in staff_indexes:
-        db.staffs.drop_index('mobile_1')
-        print("[MIGRATION] Dropped global unique index 'mobile_1' on staffs collection")
-    # The Staff Temporary Reassignment feature was removed — staff are pooled
-    # across all branches by default. Drop the legacy collection and remove the
-    # `covered_by` reference from staff_leaves so MongoEngine doesn't try to
-    # hydrate a model that no longer exists.
-    if 'staff_temp_assignments' in db.list_collection_names():
-        db.staff_temp_assignments.drop()
-        print("[MIGRATION] Dropped legacy 'staff_temp_assignments' collection")
-    leave_unset_result = db.staff_leaves.update_many(
-        {'covered_by': {'$exists': True}},
-        {'$unset': {'covered_by': ''}}
-    )
-    if leave_unset_result.modified_count:
-        print(f"[MIGRATION] Removed legacy 'covered_by' field from {leave_unset_result.modified_count} staff_leaves records")
-except Exception as e:
-    # Log so deployment/connection issues surface instead of being masked as silent no-ops.
-    # We intentionally don't re-raise: a missing index or missing collection on fresh install
-    # shouldn't block startup, but the operator needs visibility if something else broke.
-    print(f"[MIGRATION] Skipped index migration ({type(e).__name__}): {e}")
 
 # On Vercel, static SPA is served from root public/ via vercel.json rewrites.
 # Flask only handles /api/* and public invoice/feedback routes in that environment.

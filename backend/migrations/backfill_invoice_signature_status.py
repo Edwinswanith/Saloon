@@ -13,8 +13,7 @@ IMPORTANT ordering requirement: run this once, immediately after deploying the
 code that adds these fields, BEFORE any new checkout happens against the new
 code. Do not run against a live production database without first backing it
 up and testing against a copy — this script is not run automatically on boot
-(see backend/app.py's startup migration block for what IS run automatically;
-this follows the existing backend/migrations/ convention of manual scripts).
+This follows the backend/migrations/ convention of manual maintenance scripts.
 
 Run: python backend/migrations/backfill_invoice_signature_status.py
 """

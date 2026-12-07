@@ -1,15 +1,14 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { FaBirthdayCake, FaCheck, FaImage, FaPaperPlane, FaSearch, FaTimes, FaUsers } from 'react-icons/fa';
-import { apiGet } from '../utils/api';
 import {
   MAX_CAMPAIGN_IMAGE_BYTES,
-  analyzeCampaignSelection,
   createQueuedCampaign,
-  normalizeCampaignPhone,
   uploadCampaignImage,
 } from '../utils/campaignQueue';
 import { showError, showSuccess } from '../utils/toast.jsx';
 import { useAuth } from '../contexts/AuthContext';
+import useCampaignAudience from '../hooks/useCampaignAudience';
+import CampaignCustomerList from './CampaignCustomerList';
 import CompactSelect from './shared/CompactSelect';
 
 const MONTHS = [
@@ -23,37 +22,56 @@ const BirthdayCampaign = ({ onCampaignSent }) => {
   const [messageText, setMessageText] = useState('Birthday promotional offer campaign');
   const [imageFile, setImageFile] = useState(null);
   const [imagePreview, setImagePreview] = useState('');
-  const [customerSearch, setCustomerSearch] = useState('');
-  const [customers, setCustomers] = useState([]);
-  const [selectedCustomers, setSelectedCustomers] = useState(new Set());
-  const [loadingCustomers, setLoadingCustomers] = useState(false);
   const [sending, setSending] = useState(false);
   const [showConfirmModal, setShowConfirmModal] = useState(false);
 
   const monthName = MONTHS[selectedMonth - 1];
 
+  const buildAudienceEndpoint = useCallback(({
+    page, perPage, search, includeSummary,
+  }) => {
+    const params = new URLSearchParams({
+      month: String(selectedMonth),
+      page: String(page),
+      per_page: String(perPage),
+      include_summary: String(includeSummary),
+    });
+    if (search) params.set('search', search);
+    return `/api/campaigns/birthday-customers?${params.toString()}`;
+  }, [selectedMonth]);
+
+  const branchKey = currentBranch
+    ? (currentBranch.id || (currentBranch.isAll ? 'all' : 'selected'))
+    : '';
+  const audienceState = useCampaignAudience({
+    sourceKey: branchKey ? `${branchKey}:birthday:${selectedMonth}` : '',
+    buildEndpoint: buildAudienceEndpoint,
+  });
+  const {
+    audience,
+    audienceError,
+    customerSearch,
+    customers,
+    debouncedSearch,
+    excludedCustomerIds,
+    isCustomerSelected,
+    loadingCustomers,
+    page,
+    pagination,
+    resetSelection,
+    selectedCustomerIds,
+    selection,
+    selectionMode,
+    selectAllConsented,
+    setCustomerSearch,
+    setPage,
+    toggleCustomer,
+    toggleSelectAll,
+  } = audienceState;
+
   useEffect(() => {
-    if (!selectedMonth || !currentBranch) return;
-
-    const fetchBirthdayCustomers = async () => {
-      try {
-        setLoadingCustomers(true);
-        const response = await apiGet(`/api/campaigns/birthday-customers?month=${selectedMonth}`);
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok) throw new Error(data.error || 'Failed to fetch birthday customers');
-        const nextCustomers = data.customers || [];
-        setCustomers(nextCustomers);
-        setSelectedCustomers(new Set());
-      } catch (error) {
-        console.error('Error fetching birthday customers:', error);
-        showError(error.message || 'Failed to load birthday customers');
-      } finally {
-        setLoadingCustomers(false);
-      }
-    };
-
-    fetchBirthdayCustomers();
-  }, [selectedMonth, currentBranch]);
+    if (audienceError) showError(audienceError);
+  }, [audienceError]);
 
   const handleImageUpload = (event) => {
     const file = event.target.files?.[0];
@@ -77,35 +95,6 @@ const BirthdayCampaign = ({ onCampaignSent }) => {
   const removeImage = () => {
     setImageFile(null);
     setImagePreview('');
-  };
-
-  const toggleCustomer = (customerId) => {
-    setSelectedCustomers(current => {
-      const next = new Set(current);
-      if (next.has(customerId)) next.delete(customerId);
-      else next.add(customerId);
-      return next;
-    });
-  };
-
-  const normalizedCustomerSearch = customerSearch.trim().toLowerCase();
-  const customerSearchDigits = customerSearch.replace(/\D/g, '');
-  const visibleCustomers = customers.filter(customer => {
-    if (!normalizedCustomerSearch) return true;
-    const name = String(customer.name || '').toLowerCase();
-    const mobile = String(customer.mobile || '').replace(/\D/g, '');
-    return name.includes(normalizedCustomerSearch)
-      || Boolean(customerSearchDigits && mobile.includes(customerSearchDigits));
-  });
-  const consentedCustomerIds = visibleCustomers
-    .filter(customer => customer.whatsapp_consent === true)
-    .map(customer => customer.id);
-  const allConsentedSelected = consentedCustomerIds.length > 0
-    && consentedCustomerIds.every(customerId => selectedCustomers.has(customerId));
-  const selection = analyzeCampaignSelection(customers, selectedCustomers);
-
-  const toggleSelectAll = () => {
-    setSelectedCustomers(allConsentedSelected ? new Set() : new Set(consentedCustomerIds));
   };
 
   const handleSend = () => {
@@ -136,16 +125,20 @@ const BirthdayCampaign = ({ onCampaignSent }) => {
         name: `Birthday Campaign - ${monthName}`,
         messageText: messageText.trim(),
         filterType: 'birthday',
-        customerIds: Array.from(selectedCustomers),
+        customerIds: selectedCustomerIds,
         campaignType: 'birthday',
         mediaAssetId,
+        selectionMode,
+        selectionSearch: debouncedSearch,
+        excludedCustomerIds,
+        birthdayMonth: selectedMonth,
       });
       setShowConfirmModal(false);
       showSuccess(
         `Birthday campaign started for ${data.eligible_count || 0} customers; ${data.excluded_count || 0} excluded.`
       );
       removeImage();
-      setSelectedCustomers(new Set());
+      resetSelection();
       if (onCampaignSent) onCampaignSent(data);
     } catch (error) {
       console.error('Error starting birthday campaign:', error);
@@ -237,60 +230,39 @@ const BirthdayCampaign = ({ onCampaignSent }) => {
           </div>
         </div>
         <div className="customers-summary">
-          <div className="summary-item"><FaUsers /><span>Showing: {visibleCustomers.length} of {customers.length}</span></div>
+          <div className="summary-item">
+            <FaUsers />
+            <span>
+              Showing: {pagination.from}-{pagination.to} of {pagination.total}
+            </span>
+          </div>
           <div className="summary-item"><FaCheck /><span>Selected: {selection.selected}</span></div>
           <div className="summary-item"><FaCheck /><span>Consented: {selection.consented}</span></div>
           <div className="summary-item selected"><FaPaperPlane /><span>Eligible: {selection.eligible}</span></div>
           <div className="summary-item"><span>No consent: {selection.excludedNoConsent}</span></div>
           <div className="summary-item"><span>Invalid phone: {selection.excludedInvalidPhone}</span></div>
+          <div className="summary-item campaign-audience-total">
+            Audience: {audience.total_count}
+          </div>
         </div>
 
-        {loadingCustomers ? (
-          <div className="loading-state">Loading birthday customers...</div>
-        ) : customers.length === 0 ? (
-          <div className="empty-state">No customer birthdays in {monthName}</div>
-        ) : (
-          <div className="customers-list-container">
-            <div className="customers-list-header">
-              <button type="button" onClick={toggleSelectAll} className="select-all-btn">
-                {allConsentedSelected ? 'Deselect All' : 'Select All Consented'}
-              </button>
-            </div>
-            <div className="customers-list">
-              {visibleCustomers.length === 0 && (
-                <div className="campaign-customer-search-empty">No customer matches this search.</div>
-              )}
-              {visibleCustomers.map(customer => {
-                const phoneValid = Boolean(normalizeCampaignPhone(customer.mobile));
-                return (
-                  <div
-                    key={customer.id}
-                    className={`customer-item ${selectedCustomers.has(customer.id) ? 'selected' : ''}`}
-                    onClick={() => toggleCustomer(customer.id)}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={selectedCustomers.has(customer.id)}
-                      onClick={event => event.stopPropagation()}
-                      onChange={() => toggleCustomer(customer.id)}
-                    />
-                    <div className="customer-info">
-                      <div className="customer-name">{customer.name}</div>
-                      <div className="customer-mobile">{customer.mobile}</div>
-                      {customer.dob && <div className="customer-dob">Birthday: {formatDate(customer.dob)}</div>}
-                      {!customer.whatsapp_consent && (
-                        <span className="no-consent-badge">Excluded: No WhatsApp Consent</span>
-                      )}
-                      {customer.whatsapp_consent && !phoneValid && (
-                        <span className="invalid-phone-badge">Excluded: Invalid Phone</span>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
+        <CampaignCustomerList
+          customers={customers}
+          emptyMessage={`No customer birthdays match ${monthName}.`}
+          isCustomerSelected={isCustomerSelected}
+          loading={loadingCustomers}
+          onPageChange={setPage}
+          onToggleCustomer={toggleCustomer}
+          onToggleSelectAll={toggleSelectAll}
+          pagination={{ ...pagination, page }}
+          renderExtra={customer => (
+            customer.dob
+              ? <div className="customer-dob">Birthday: {formatDate(customer.dob)}</div>
+              : null
+          )}
+          rowHeight={120}
+          selectAllConsented={selectAllConsented}
+        />
       </div>
 
       <div className="campaign-section send-section">

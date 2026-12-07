@@ -241,7 +241,8 @@ class CustomerConsentEligibilityTests(unittest.TestCase):
             self.assertIn(required, customer_list)
         for campaign_source in (general_campaign, birthday_campaign):
             self.assertIn('Name or mobile number', campaign_source)
-            self.assertIn('setSelectedCustomers(new Set());', campaign_source)
+            self.assertIn('resetSelection();', campaign_source)
+            self.assertIn('useCampaignAudience', campaign_source)
 
 
 class BulkQuery:

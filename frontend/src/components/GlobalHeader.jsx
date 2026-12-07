@@ -3,14 +3,16 @@ import { FaBell, FaUser, FaSignOutAlt, FaBars, FaTimes, FaCheckDouble } from 're
 import { useAuth } from '../contexts/AuthContext';
 import { useBusiness } from '../contexts/BusinessContext';
 import { apiGet, apiPut } from '../utils/api';
+import {
+  getNotificationPollDelay,
+  isNotificationAuthFailure,
+} from '../utils/notificationPolling';
 import Profile from './Profile';
 import BranchSelector from './BranchSelector';
 import './GlobalHeader.css';
 
-const POLL_INTERVAL = 30000;
-
 const GlobalHeader = ({ onMobileMenuToggle }) => {
-  const { user, logout, hasAnyRole } = useAuth();
+  const { user, token, logout, hasAnyRole } = useAuth();
   const { businessName } = useBusiness();
   const [showProfile, setShowProfile] = useState(false);
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
@@ -18,35 +20,98 @@ const GlobalHeader = ({ onMobileMenuToggle }) => {
   const [notifications, setNotifications] = useState([]);
   const [unreadCount, setUnreadCount] = useState(0);
   const dropdownRef = useRef(null);
+  const notificationRequestInFlightRef = useRef(false);
+  const notificationPollingStoppedRef = useRef(false);
+  const notificationFailureCountRef = useRef(0);
 
   const isManagerOrOwner = hasAnyRole('manager', 'owner');
 
-  const fetchNotifications = useCallback(async () => {
-    if (!isManagerOrOwner) return;
+  const fetchNotifications = useCallback(async ({ force = false } = {}) => {
+    if (!isManagerOrOwner) return 'disabled';
+    if (notificationPollingStoppedRef.current) return 'auth-blocked';
+    if (!force && document.visibilityState !== 'visible') return 'hidden';
+    if (notificationRequestInFlightRef.current) return 'busy';
+
+    notificationRequestInFlightRef.current = true;
     try {
       const res = await apiGet('/api/notifications');
+      if (isNotificationAuthFailure(res.status)) {
+        notificationPollingStoppedRef.current = true;
+        return 'auth-blocked';
+      }
+
       if (res.ok) {
         const data = await res.json();
         setNotifications(data.notifications || []);
         setUnreadCount(data.unread_count || 0);
+        notificationFailureCountRef.current = 0;
+        return 'success';
       }
+
+      notificationFailureCountRef.current += 1;
+      return 'error';
     } catch {
-      // Silent fail for polling
+      notificationFailureCountRef.current += 1;
+      return 'error';
+    } finally {
+      notificationRequestInFlightRef.current = false;
     }
   }, [isManagerOrOwner]);
 
   useEffect(() => {
-    fetchNotifications();
     if (!isManagerOrOwner) return;
-    const interval = setInterval(fetchNotifications, POLL_INTERVAL);
-    return () => clearInterval(interval);
-  }, [fetchNotifications, isManagerOrOwner]);
 
-  useEffect(() => {
-    const handleBranchChange = () => fetchNotifications();
+    let disposed = false;
+    let timeoutId = null;
+    notificationPollingStoppedRef.current = false;
+    notificationFailureCountRef.current = 0;
+
+    const clearScheduledPoll = () => {
+      if (timeoutId !== null) {
+        window.clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+    };
+
+    const schedulePoll = (delay) => {
+      clearScheduledPoll();
+      if (disposed || notificationPollingStoppedRef.current) return;
+      timeoutId = window.setTimeout(runPoll, delay);
+    };
+
+    const runPoll = async (force = false) => {
+      const result = await fetchNotifications({ force });
+      if (disposed || result === 'auth-blocked') return;
+      if (document.visibilityState !== 'visible') return;
+
+      schedulePoll(getNotificationPollDelay(notificationFailureCountRef.current));
+    };
+
+    const handleVisibilityChange = () => {
+      clearScheduledPoll();
+      if (document.visibilityState === 'visible' && !notificationPollingStoppedRef.current) {
+        runPoll(true);
+      }
+    };
+
+    const handleBranchChange = () => {
+      clearScheduledPoll();
+      notificationFailureCountRef.current = 0;
+      if (document.visibilityState === 'visible' && !notificationPollingStoppedRef.current) {
+        runPoll(true);
+      }
+    };
+
+    runPoll();
+    document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('branchChanged', handleBranchChange);
-    return () => window.removeEventListener('branchChanged', handleBranchChange);
-  }, [fetchNotifications]);
+    return () => {
+      disposed = true;
+      clearScheduledPoll();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('branchChanged', handleBranchChange);
+    };
+  }, [fetchNotifications, isManagerOrOwner, token]);
 
   useEffect(() => {
     const handleClickOutside = (e) => {
@@ -61,7 +126,9 @@ const GlobalHeader = ({ onMobileMenuToggle }) => {
   }, [showNotifications]);
 
   const handleBellClick = () => {
-    setShowNotifications((prev) => !prev);
+    const openingNotifications = !showNotifications;
+    setShowNotifications(openingNotifications);
+    if (openingNotifications) fetchNotifications({ force: true });
   };
 
   const handleNotificationClick = async (notif) => {

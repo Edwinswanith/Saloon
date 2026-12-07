@@ -277,9 +277,19 @@
 }
 
 .customers-list-header {
+  align-items: center;
+  display: flex;
+  gap: 16px;
+  justify-content: space-between;
   padding: 12px 16px;
   background: var(--gray-50);
   border-bottom: 1px solid var(--gray-200);
+}
+
+.campaign-audience-scope {
+  color: var(--gray-500);
+  font-size: 12px;
+  text-align: right;
 }
 
 .select-all-btn {
@@ -299,6 +309,25 @@
 .customers-list {
   max-height: 400px;
   overflow-y: auto;
+}
+
+.campaign-customer-virtual-list {
+  max-height: 400px;
+  position: relative;
+}
+
+.campaign-customer-virtual-spacer {
+  position: relative;
+  width: 100%;
+}
+
+.campaign-customer-virtual-list .customer-item {
+  box-sizing: border-box;
+  left: 0;
+  position: absolute;
+  right: 0;
+  top: 0;
+  width: 100%;
 }
 
 .customer-item {
@@ -330,6 +359,7 @@
 
 .customer-info {
   flex: 1;
+  min-width: 0;
 }
 
 .customer-name {
@@ -373,6 +403,47 @@
 .campaign-heading-icon {
   margin-right: 8px;
   vertical-align: -2px;
+}
+
+.campaign-pagination {
+  align-items: center;
+  background: var(--gray-50);
+  border-top: 1px solid var(--gray-200);
+  color: var(--gray-600);
+  display: flex;
+  font-size: 13px;
+  gap: 12px;
+  justify-content: flex-end;
+  min-height: 48px;
+  padding: 8px 12px;
+}
+
+.campaign-page-button {
+  align-items: center;
+  background: white;
+  border: 1px solid var(--gray-300);
+  border-radius: 6px;
+  color: var(--gray-700);
+  cursor: pointer;
+  display: inline-flex;
+  height: 32px;
+  justify-content: center;
+  padding: 0;
+  width: 32px;
+}
+
+.campaign-page-button:hover:not(:disabled) {
+  border-color: var(--primary-600);
+  color: var(--primary-600);
+}
+
+.campaign-page-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.campaign-audience-total {
+  margin-left: auto;
 }
 
 .send-section {
@@ -875,6 +946,24 @@
   .summary-item {
     flex: 1 1 40%;
     font-size: 13px;
+  }
+
+  .campaign-audience-total {
+    margin-left: 0;
+  }
+
+  .customers-list-header {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .campaign-audience-scope {
+    text-align: left;
+  }
+
+  .campaign-pagination {
+    justify-content: space-between;
   }
 
   /* Filter select – full width */

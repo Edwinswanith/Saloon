@@ -26,6 +26,7 @@ export default function SignatureSection({ billId, invoiceData, onFinalized }) {
   const padRef = useRef(null)
   const idempotencyKeyRef = useRef(genIdempotencyKey())
   const cachedSignatureRef = useRef(null) // exported PNG cached across retries
+  const processingInvoiceRef = useRef(false)
 
   const [strokeCount, setStrokeCount] = useState(0)
   const [submitting, setSubmitting] = useState(false)
@@ -107,6 +108,34 @@ export default function SignatureSection({ billId, invoiceData, onFinalized }) {
     cachedSignatureRef.current = null
   }
 
+  const processQueuedInvoice = async (initialResult, dedupeKey) => {
+    if (!['pending', 'processing'].includes(initialResult?.status)) {
+      notifyInvoiceWhatsAppResult(initialResult, dedupeKey)
+      return
+    }
+    if (processingInvoiceRef.current) return
+    processingInvoiceRef.current = true
+    try {
+      const response = await apiPost(`/api/bills/${billId}/whatsapp-invoice/process`, {})
+      const payload = await response.json()
+      notifyInvoiceWhatsAppResult(
+        payload.whatsapp_invoice || initialResult,
+        `${dedupeKey}:processed`,
+      )
+    } catch (_) {
+      notifyInvoiceWhatsAppResult(initialResult, `${dedupeKey}:queued`)
+    } finally {
+      processingInvoiceRef.current = false
+    }
+  }
+
+  useEffect(() => {
+    if (!isFinalized || !['pending', 'processing'].includes(invoiceData?.whatsapp_invoice?.status)) return
+    void processQueuedInvoice(invoiceData.whatsapp_invoice, `${billId}:recovery`)
+    // The ref prevents concurrent processing; status changes drive any later retry.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [billId, invoiceData?.whatsapp_invoice?.status, isFinalized])
+
   const submit = async (body) => {
     setSubmitting(true)
     setError(null)
@@ -124,10 +153,11 @@ export default function SignatureSection({ billId, invoiceData, onFinalized }) {
         }
         return
       }
+      void processQueuedInvoice(
+        result.whatsapp_invoice,
+        `${billId}:${body.idempotency_key}`,
+      )
       onFinalized && onFinalized(result)
-      // Only the fresh finalize response carries whatsapp_invoice; replays and
-      // 409s above never do, so they never toast. Sign and skip share this path.
-      notifyInvoiceWhatsAppResult(result.whatsapp_invoice, `${billId}:${body.idempotency_key}`)
     } catch (e) {
       setError('Network error — your signature has not been lost. Tap Retry once you have a connection.')
     } finally {

@@ -322,6 +322,9 @@ const QuickSale = () => {
   // Fetch essential data on component mount
   // Packages, products, and memberships are fetched on-demand when needed
   useEffect(() => {
+    setAvailablePackages([])
+    setAvailableProducts([])
+    setAvailableMemberships([])
     fetchCustomers()
     fetchStaff()
     fetchServices()
@@ -671,24 +674,6 @@ const QuickSale = () => {
       showError('Failed to load appointment data')
     }
   }
-
-  // Listen for branch changes
-  useEffect(() => {
-    const handleBranchChange = () => {
-      console.log('[QuickSale] Branch changed, refreshing data...')
-      fetchCustomers()
-      fetchStaff()
-      fetchServices()
-      fetchTaxConfig()
-      // Reset deferred data so it re-fetches on next use
-      setAvailablePackages([])
-      setAvailableProducts([])
-      setAvailableMemberships([])
-    }
-    
-    window.addEventListener('branchChanged', handleBranchChange)
-    return () => window.removeEventListener('branchChanged', handleBranchChange)
-  }, [currentBranch])
 
   // Close dropdown when clicking outside
   useEffect(() => {

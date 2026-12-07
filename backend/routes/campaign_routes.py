@@ -9,6 +9,7 @@ from models import (
 )
 from datetime import datetime, timedelta
 from bson import ObjectId
+from mongoengine import Q
 from mongoengine.errors import NotUniqueError
 from utils.auth import get_current_user, require_auth, require_role
 from utils.branch_filter import apply_branch_scope, apply_branch_scope_to_match, get_selected_branch
@@ -52,9 +53,13 @@ from utils.branch_filter import is_demo_branch
 from models import to_dict
 import hmac
 import os
+import re
 import uuid
 
 campaign_bp = Blueprint('campaigns', __name__)
+
+DEFAULT_CAMPAIGN_CUSTOMER_PAGE_SIZE = 100
+MAX_CAMPAIGN_CUSTOMER_PAGE_SIZE = 200
 
 @campaign_bp.before_request
 def handle_preflight():
@@ -121,6 +126,237 @@ def _doc_or_id_to_string(value):
         return str(value)
     except Exception:
         return ''
+
+
+def _campaign_search_value(value):
+    return str(value or '').strip()[:100]
+
+
+def _apply_campaign_customer_search(query, search):
+    """Apply bounded server-side name/mobile search without loading documents."""
+    normalized = _campaign_search_value(search)
+    if not normalized:
+        return query
+
+    for term in normalized.split():
+        digits = ''.join(character for character in term if character.isdigit())
+        criteria = (
+            Q(first_name__icontains=term)
+            | Q(last_name__icontains=term)
+        )
+        criteria |= Q(mobile__icontains=digits or term)
+        query = query.filter(criteria)
+    return query
+
+
+def _inactive_campaign_customer_ids(branch, current_user=None):
+    cutoff_date = datetime.utcnow() - timedelta(days=60)
+    recent_bills_query = apply_branch_scope(
+        Bill.objects(is_deleted=False, bill_date__gte=cutoff_date),
+        branch,
+        current_user,
+    )
+    all_bills_query = apply_branch_scope(
+        Bill.objects(is_deleted=False), branch, current_user
+    )
+    recent_customer_ids = {
+        _doc_or_id_to_string(customer)
+        for customer in recent_bills_query.distinct('customer')
+    }
+    return [
+        ObjectId(customer_id)
+        for customer_id in (
+            _doc_or_id_to_string(customer)
+            for customer in all_bills_query.distinct('customer')
+        )
+        if ObjectId.is_valid(customer_id)
+        and customer_id not in recent_customer_ids
+    ]
+
+
+def _general_campaign_customer_query(filter_type, branch, current_user=None):
+    query = apply_branch_scope(
+        Customer.objects(merged_into=None), branch, current_user
+    )
+    if filter_type == 'gender_female':
+        return query.filter(gender='Female')
+    if filter_type == 'gender_male':
+        return query.filter(gender='Male')
+    if filter_type == 'inactive':
+        return query.filter(
+            id__in=_inactive_campaign_customer_ids(branch, current_user)
+        )
+    return query
+
+
+def _campaign_audience_summary(query):
+    """Return audience counts while reading only consented phone fields."""
+    total = query.count()
+    consented_query = query.filter(whatsapp_consent=True)
+    consented = consented_query.count()
+    eligible = sum(
+        1
+        for customer in consented_query.only('mobile')
+        if normalize_indian_campaign_phone(customer.mobile)
+    )
+    return {
+        'total_count': total,
+        'consented_count': consented,
+        'eligible_count': eligible,
+        'no_consent_count': max(0, total - consented),
+        'invalid_phone_count': max(0, consented - eligible),
+    }
+
+
+def _campaign_payload_summary(customers):
+    consented = sum(
+        1 for customer in customers if customer.get('whatsapp_consent') is True
+    )
+    eligible = sum(
+        1
+        for customer in customers
+        if customer.get('whatsapp_consent') is True
+        and normalize_indian_campaign_phone(customer.get('mobile'))
+    )
+    return {
+        'total_count': len(customers),
+        'consented_count': consented,
+        'eligible_count': eligible,
+        'no_consent_count': max(0, len(customers) - consented),
+        'invalid_phone_count': max(0, consented - eligible),
+    }
+
+
+def _campaign_payload_matches_search(customer, search):
+    normalized = _campaign_search_value(search).lower()
+    if not normalized:
+        return True
+    name = str(customer.get('name') or '').lower()
+    mobile = ''.join(
+        character
+        for character in str(customer.get('mobile') or '')
+        if character.isdigit()
+    )
+    for term in normalized.split():
+        digits = ''.join(character for character in term if character.isdigit())
+        if term not in name and not (digits and digits in mobile):
+            return False
+    return True
+
+
+def _campaign_pagination():
+    page = max(1, request.args.get('page', 1, type=int) or 1)
+    per_page = request.args.get(
+        'per_page', DEFAULT_CAMPAIGN_CUSTOMER_PAGE_SIZE, type=int
+    ) or DEFAULT_CAMPAIGN_CUSTOMER_PAGE_SIZE
+    per_page = max(1, min(per_page, MAX_CAMPAIGN_CUSTOMER_PAGE_SIZE))
+    requested = 'page' in request.args or 'per_page' in request.args
+    return page, per_page, requested
+
+
+def _pagination_payload(page, per_page, total, returned):
+    pages = max(1, (total + per_page - 1) // per_page)
+    return {
+        'page': page,
+        'per_page': per_page,
+        'pages': pages,
+        'total': total,
+        'from': ((page - 1) * per_page + 1) if returned else 0,
+        'to': ((page - 1) * per_page + returned) if returned else 0,
+    }
+
+
+def _paginated_general_campaign_customers(
+    filter_type, branch, current_user=None, *, search='', page=1, per_page=100,
+    include_summary=True,
+):
+    if filter_type in {'top10_revenue', 'top10_visits'}:
+        filtered = [
+            customer
+            for customer in get_filtered_customers(
+                filter_type, branch, current_user
+            )
+            if _campaign_payload_matches_search(customer, search)
+        ]
+        start = (page - 1) * per_page
+        return filtered[start:start + per_page], len(filtered), (
+            _campaign_payload_summary(filtered) if include_summary else None
+        )
+
+    query = _general_campaign_customer_query(
+        filter_type, branch, current_user
+    )
+    query = _apply_campaign_customer_search(query, search)
+    total = query.count()
+    customers = list(
+        query.order_by('first_name', 'last_name', 'id')
+        .skip((page - 1) * per_page)
+        .limit(per_page)
+    )
+    stats_map = _bill_stats_by_customer(
+        [customer.id for customer in customers], branch, current_user
+    )
+    payloads = [
+        _campaign_customer_payload(
+            customer, stats_map.get(str(customer.id))
+        )
+        for customer in customers
+    ]
+    return payloads, total, (
+        _campaign_audience_summary(query) if include_summary else None
+    )
+
+
+def _birthday_customer_ids(
+    month, branch, current_user=None, *, search=''
+):
+    match_stage = {
+        'merged_into': None,
+        'dob': {'$exists': True, '$ne': None},
+    }
+    apply_branch_scope_to_match(match_stage, branch, current_user)
+    normalized_search = _campaign_search_value(search)
+    if normalized_search:
+        clauses = []
+        for term in normalized_search.split():
+            pattern = re.escape(term)
+            digits = ''.join(
+                character for character in term if character.isdigit()
+            )
+            clauses.append({'$or': [
+                {'first_name': {'$regex': pattern, '$options': 'i'}},
+                {'last_name': {'$regex': pattern, '$options': 'i'}},
+                {'mobile': {
+                    '$regex': re.escape(digits or term), '$options': 'i'
+                }},
+            ]})
+        match_stage['$and'] = clauses
+
+    pipeline = [
+        {'$match': match_stage},
+        {'$addFields': {
+            'dob_month': {'$month': '$dob'},
+            'dob_day': {'$dayOfMonth': '$dob'},
+        }},
+        {'$match': {'dob_month': month}},
+        {'$sort': {'dob_day': 1, 'first_name': 1, '_id': 1}},
+        {'$project': {'_id': 1}},
+    ]
+    return [
+        document['_id']
+        for document in Customer.objects.aggregate(pipeline)
+        if document.get('_id')
+    ]
+
+
+def _birthday_customer_payload(customer):
+    return {
+        'id': str(customer.id),
+        'name': _customer_name(customer),
+        'mobile': customer.mobile,
+        'dob': customer.dob.isoformat() if customer.dob else None,
+        'whatsapp_consent': customer.whatsapp_consent or False,
+    }
 
 
 def get_filtered_customers(filter_type, branch, current_user=None):
@@ -232,17 +468,52 @@ def get_filtered_customers(filter_type, branch, current_user=None):
 @campaign_bp.route('/customers', methods=['GET'])
 @require_role('manager', 'owner')
 def get_campaign_customers(current_user=None):
-    """Get filtered customer list for campaign targeting"""
+    """Get a branch-scoped, searchable campaign audience page."""
     try:
         filter_type = request.args.get('filter', 'all')
         branch = get_selected_branch(request, current_user)
-        customers = get_filtered_customers(filter_type, branch, current_user)
+        search = _campaign_search_value(request.args.get('search'))
+        page, per_page, pagination_requested = _campaign_pagination()
+        include_summary = request.args.get(
+            'include_summary', 'true'
+        ).strip().lower() != 'false'
+
+        if pagination_requested:
+            customers, total, summary = _paginated_general_campaign_customers(
+                filter_type,
+                branch,
+                current_user,
+                search=search,
+                page=page,
+                per_page=per_page,
+                include_summary=include_summary,
+            )
+        else:
+            customers = [
+                customer
+                for customer in get_filtered_customers(
+                    filter_type, branch, current_user
+                )
+                if _campaign_payload_matches_search(customer, search)
+            ]
+            total = len(customers)
+            summary = (
+                _campaign_payload_summary(customers)
+                if include_summary else None
+            )
+            per_page = max(1, total)
         
-        response = jsonify({
+        payload = {
             'customers': customers,
             'count': len(customers),
-            'filter_type': filter_type
-        })
+            'filter_type': filter_type,
+            'pagination': _pagination_payload(
+                page, per_page, total, len(customers)
+            ),
+        }
+        if summary is not None:
+            payload['summary'] = summary
+        response = jsonify(payload)
         response.headers.add('Access-Control-Allow-Origin', '*')
         return response, 200
     except Exception as e:
@@ -254,7 +525,7 @@ def get_campaign_customers(current_user=None):
 @campaign_bp.route('/birthday-customers', methods=['GET'])
 @require_role('manager', 'owner')
 def get_birthday_customers(current_user=None):
-    """Get customers whose birthday falls in the specified month"""
+    """Get a branch-scoped, searchable birthday audience page."""
     try:
         month = request.args.get('month', type=int)
         if not month or month < 1 or month > 12:
@@ -263,43 +534,45 @@ def get_birthday_customers(current_user=None):
             return response, 400
         
         branch = get_selected_branch(request, current_user)
-        
-        # Use aggregation pipeline since MongoEngine doesn't support __month on date fields
-        match_stage = {
-            "merged_into": None,
-            "dob": {"$exists": True, "$ne": None}
+        search = _campaign_search_value(request.args.get('search'))
+        page, per_page, pagination_requested = _campaign_pagination()
+        include_summary = request.args.get(
+            'include_summary', 'true'
+        ).strip().lower() != 'false'
+        customer_ids = _birthday_customer_ids(
+            month, branch, current_user, search=search
+        )
+        total = len(customer_ids)
+        if pagination_requested:
+            start = (page - 1) * per_page
+            page_ids = customer_ids[start:start + per_page]
+        else:
+            page_ids = customer_ids
+            per_page = max(1, total)
+
+        customer_map = {
+            str(customer.id): customer
+            for customer in Customer.objects(id__in=page_ids)
         }
-        apply_branch_scope_to_match(match_stage, branch, current_user)
-
-        pipeline = [
-            {"$match": match_stage},
-            {"$addFields": {"dob_month": {"$month": "$dob"}}},
-            {"$match": {"dob_month": month}}
+        customers = [
+            customer_map[str(customer_id)]
+            for customer_id in page_ids
+            if str(customer_id) in customer_map
         ]
+        result = [_birthday_customer_payload(customer) for customer in customers]
 
-        customer_docs = list(Customer.objects.aggregate(pipeline))
-        customer_ids = [doc['_id'] for doc in customer_docs]
-        customers = list(Customer.objects(id__in=customer_ids))
-        
-        result = []
-        for customer in customers:
-            customer_name = f"{customer.first_name or ''} {customer.last_name or ''}".strip() or 'N/A'
-            result.append({
-                'id': str(customer.id),
-                'name': customer_name,
-                'mobile': customer.mobile,
-                'dob': customer.dob.isoformat() if customer.dob else None,
-                'whatsapp_consent': customer.whatsapp_consent or False
-            })
-        
-        # Sort by day of month
-        result.sort(key=lambda x: int(x['dob'].split('-')[2]) if x['dob'] else 999)
-        
-        response = jsonify({
+        payload = {
             'customers': result,
             'count': len(result),
-            'month': month
-        })
+            'month': month,
+            'pagination': _pagination_payload(
+                page, per_page, total, len(result)
+            ),
+        }
+        if include_summary:
+            summary_query = Customer.objects(id__in=customer_ids)
+            payload['summary'] = _campaign_audience_summary(summary_query)
+        response = jsonify(payload)
         response.headers.add('Access-Control-Allow-Origin', '*')
         return response, 200
     except Exception as e:
@@ -337,6 +610,70 @@ def upload_campaign_media(current_user=None):
     return _store_whatsapp_media_upload(current_user)
 
 
+def _resolve_all_consented_campaign_audience(
+    data, filter_type, branch, current_user=None
+):
+    """Resolve an entire filtered audience on the server, preserving consent."""
+    excluded_ids = data.get('excluded_customer_ids') or []
+    if not isinstance(excluded_ids, list):
+        return [], [], 'excluded_customer_ids must be an array.'
+    excluded_values = {
+        str(customer_id)
+        for customer_id in excluded_ids
+        if customer_id is not None
+    }
+    if any(not ObjectId.is_valid(value) for value in excluded_values):
+        return [], [], 'excluded_customer_ids contains an invalid customer ID.'
+
+    search = _campaign_search_value(data.get('selection_search'))
+    campaign_type = str(data.get('campaign_type', 'general') or 'general')
+
+    if campaign_type == 'birthday':
+        try:
+            month = int(data.get('birthday_month'))
+        except (TypeError, ValueError):
+            month = 0
+        if month < 1 or month > 12:
+            return [], [], 'A valid birthday month is required.'
+        audience_ids = _birthday_customer_ids(
+            month, branch, current_user, search=search
+        )
+        query = Customer.objects(
+            id__in=audience_ids,
+            merged_into=None,
+            whatsapp_consent=True,
+        )
+        query = apply_branch_scope(query, branch, current_user)
+    elif filter_type in {'top10_revenue', 'top10_visits'}:
+        audience_ids = [
+            customer['id']
+            for customer in get_filtered_customers(
+                filter_type, branch, current_user
+            )
+            if customer.get('whatsapp_consent') is True
+            and _campaign_payload_matches_search(customer, search)
+        ]
+        query = Customer.objects(
+            id__in=audience_ids,
+            merged_into=None,
+            whatsapp_consent=True,
+        )
+        query = apply_branch_scope(query, branch, current_user)
+    else:
+        query = _general_campaign_customer_query(
+            filter_type, branch, current_user
+        ).filter(whatsapp_consent=True)
+        query = _apply_campaign_customer_search(query, search)
+
+    if excluded_values:
+        query = query.filter(
+            id__nin=[ObjectId(value) for value in excluded_values]
+        )
+    customers = list(query)
+    requested_ids = [str(customer.id) for customer in customers]
+    return customers, requested_ids, None
+
+
 @campaign_bp.route('/send', methods=['POST'])
 @require_role('manager', 'owner')
 def send_campaign(current_user=None):
@@ -358,27 +695,41 @@ def send_campaign(current_user=None):
 
         branch = get_selected_branch(request, current_user)
         filter_type = data.get('filter_type', 'all')
+        selection_mode = str(
+            data.get('selection_mode', 'explicit') or 'explicit'
+        ).strip().lower()
         customer_ids = data.get('customer_ids', [])
         if customer_ids and not isinstance(customer_ids, list):
             return jsonify({'error': 'customer_ids must be an array.'}), 400
 
-        if customer_ids:
+        if selection_mode == 'explicit' and customer_ids:
             requested_ids = list(dict.fromkeys(
                 str(customer_id) for customer_id in customer_ids if customer_id is not None
             ))
             valid_ids = [customer_id for customer_id in requested_ids if ObjectId.is_valid(customer_id)]
             customers_query = Customer.objects(id__in=valid_ids, merged_into=None)
             customers = list(apply_branch_scope(customers_query, branch, current_user))
-        else:
-            if delivery_method == 'api':
+        elif selection_mode == 'all_consented':
+            customers, requested_ids, audience_error = (
+                _resolve_all_consented_campaign_audience(
+                    data, filter_type, branch, current_user
+                )
+            )
+            if audience_error:
                 return jsonify({
-                    'error': 'Select explicit customers for a production API campaign.',
-                    'error_code': 'campaign_recipients_required',
+                    'error': audience_error,
+                    'error_code': 'campaign_audience_invalid',
                 }), 400
-            customers_data = get_filtered_customers(filter_type, branch, current_user)
-            requested_ids = [customer['id'] for customer in customers_data]
-            customers_query = Customer.objects(id__in=requested_ids, merged_into=None)
-            customers = list(apply_branch_scope(customers_query, branch, current_user))
+        elif selection_mode == 'explicit':
+            return jsonify({
+                'error': 'Select explicit customers for a production API campaign.',
+                'error_code': 'campaign_recipients_required',
+            }), 400
+        else:
+            return jsonify({
+                'error': 'Unsupported campaign audience selection.',
+                'error_code': 'campaign_audience_invalid',
+            }), 400
 
         return _send_meta_campaign(
             data, current_user, branch, filter_type, customers, requested_ids
