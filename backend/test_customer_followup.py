@@ -281,6 +281,52 @@ class CustomerFollowUpTests(unittest.TestCase):
         })
         self.assertEqual(follow_up.branch.id, self.branch.id)
 
+    def test_list_paginates_in_mongodb_and_preserves_full_total(self):
+        customers = [
+            self.customer(30 + index, first_name=f'Customer {index}')
+            for index in range(5)
+        ]
+        for customer in customers:
+            self.visit(customer, 40)
+
+        first = self.client.get(
+            '/api/customer-followups/?min_days=30&page=1&per_page=2',
+            headers=self.headers,
+        ).get_json()
+        third = self.client.get(
+            '/api/customer-followups/?min_days=30&page=3&per_page=2',
+            headers=self.headers,
+        ).get_json()
+
+        self.assertEqual(first['total'], 5)
+        self.assertEqual(first['count'], 2)
+        self.assertEqual(first['metrics']['inactive'], 5)
+        self.assertEqual(third['total'], 5)
+        self.assertEqual(third['count'], 1)
+
+    def test_other_branch_followup_does_not_hide_selected_branch_customer(self):
+        customer = self.customer(40, first_name='Branch Safe')
+        self.visit(customer, 40)
+        CustomerFollowUp(
+            customer=customer,
+            branch=self.other_branch,
+            client_request_id=str(uuid.uuid4()),
+            reference_last_visit_at=datetime.utcnow() - timedelta(days=40),
+            channel='whatsapp',
+            followup_status='failed',
+        ).save()
+
+        response = self.client.get(
+            '/api/customer-followups/?min_days=30',
+            headers=self.headers,
+        )
+        body = response.get_json()
+
+        self.assertEqual(response.status_code, 200, body)
+        self.assertEqual(body['total'], 1)
+        self.assertIsNone(body['customers'][0]['follow_up'])
+        self.assertEqual(body['metrics']['failed'], 0)
+
     def test_reason_endpoint_keeps_current_reason_and_append_only_audit(self):
         customer = self.customer(3)
         self.visit(customer, 35)

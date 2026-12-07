@@ -2,17 +2,17 @@
 
 import hashlib
 import json
-import os
+import re
 import uuid
 from datetime import datetime, timedelta
 
 from bson import ObjectId
 from flask import Blueprint, jsonify, request
-from mongoengine import Q
 from mongoengine.errors import NotUniqueError
 
 from models import (
     CampaignWhatsAppRecipient,
+    Bill,
     Customer,
     CustomerFollowUp,
     CustomerFollowUpReasonAudit,
@@ -22,6 +22,7 @@ from routes.campaign_routes import _campaign_summary, _process_campaign_batch
 from utils.auth import require_role
 from utils.branch_filter import (
     apply_branch_scope,
+    apply_branch_scope_to_match,
     get_selected_branch,
     is_demo_branch,
 )
@@ -52,6 +53,7 @@ from utils.meta_whatsapp_service import (
 customer_followup_bp = Blueprint('customer_followups', __name__)
 ALLOWED_INACTIVITY_DAYS = {7, 15, 30, 60, 90}
 FOLLOWUP_COOLDOWN_DAYS = 7
+IST_OFFSET = timedelta(hours=5, minutes=30)
 
 
 def _iso(value):
@@ -129,6 +131,261 @@ def _followup_payload(follow_up):
     }
 
 
+def _followup_mapping_payload(follow_up, return_invoice=None):
+    """Serialize the latest follow-up returned by the list aggregation."""
+    if not follow_up or not follow_up.get('_id'):
+        return None
+    returned_at = follow_up.get('returned_at')
+    meta_status = follow_up.get('followup_status') or 'not_contacted'
+    return {
+        'id': str(follow_up['_id']),
+        'channel': follow_up.get('channel'),
+        'meta_status': meta_status,
+        'business_status': 'returned' if returned_at else meta_status,
+        'sent_at': _iso(follow_up.get('followup_sent_at')),
+        'delivered_at': _iso(follow_up.get('delivered_at')),
+        'read_at': _iso(follow_up.get('read_at')),
+        'failed_at': _iso(follow_up.get('failed_at')),
+        'failure_code': follow_up.get('failure_code'),
+        'reason': follow_up.get('reason'),
+        'reason_label': FOLLOWUP_REASON_LABELS.get(follow_up.get('reason')),
+        'reason_notes': follow_up.get('reason_notes'),
+        'reason_recorded_by_name': follow_up.get('reason_recorded_by_name'),
+        'reason_recorded_at': _iso(follow_up.get('reason_recorded_at')),
+        'returned': bool(returned_at),
+        'returned_at': _iso(returned_at),
+        'return_invoice_id': (
+            str(follow_up.get('return_invoice'))
+            if follow_up.get('return_invoice') else None
+        ),
+        'return_invoice_number': (
+            return_invoice.get('invoice_number') if return_invoice else None
+        ),
+        'created_at': _iso(follow_up.get('created_at')),
+    }
+
+
+def _metrics_from_counts(counts):
+    counts = counts or {}
+    sent = int(counts.get('sent', 0) or 0)
+    delivered = int(counts.get('delivered', 0) or 0)
+    read = int(counts.get('read', 0) or 0)
+    returned = int(counts.get('returned', 0) or 0)
+    return {
+        'inactive': int(counts.get('inactive', 0) or 0),
+        'contacted': int(counts.get('contacted', 0) or 0),
+        'sent': sent,
+        'delivered': delivered,
+        'read': read,
+        'failed': int(counts.get('failed', 0) or 0),
+        'returned': returned,
+        'delivery_rate': round((delivered / sent * 100), 1) if sent else 0,
+        'read_rate': round((read / delivered * 100), 1) if delivered else 0,
+        'return_conversion_rate': round(
+            (returned / delivered * 100), 1
+        ) if delivered else 0,
+        'rate_denominators': {
+            'delivery': 'delivered / sent',
+            'read': 'read / delivered',
+            'return_conversion': 'returned / delivered',
+        },
+    }
+
+
+def _ist_day_start_utc(value):
+    return datetime.combine(value, datetime.min.time()) - IST_OFFSET
+
+
+def _aggregated_followup_page(
+    branch,
+    current_user,
+    *,
+    min_days,
+    last_visit_from,
+    last_visit_to,
+    search,
+    consent_filter,
+    status_filter,
+    returned_filter,
+    reason_filter,
+    page,
+    per_page,
+):
+    """Fetch one list page and its full filtered metrics inside MongoDB."""
+    bill_match = {
+        'is_deleted': False,
+        'booking_status': 'service-completed',
+        'payment_mode': {'$exists': True, '$nin': [None, '']},
+        'customer': {'$ne': None},
+    }
+    apply_branch_scope_to_match(bill_match, branch, current_user)
+
+    today_ist = (datetime.utcnow() + IST_OFFSET).date()
+    visit_match = {
+        '$lt': _ist_day_start_utc(today_ist - timedelta(days=min_days) + timedelta(days=1))
+    }
+    if last_visit_from:
+        visit_match['$gte'] = _ist_day_start_utc(last_visit_from)
+    if last_visit_to:
+        visit_match['$lt'] = min(
+            visit_match['$lt'],
+            _ist_day_start_utc(last_visit_to + timedelta(days=1)),
+        )
+
+    customer_match = {
+        'customer_doc.branch': {'$ne': None},
+        'customer_doc.merged_into': None,
+        '$expr': {'$eq': ['$customer_doc.branch', '$branch']},
+    }
+    if search:
+        pattern = re.escape(search)
+        customer_match['$or'] = [
+            {'customer_doc.first_name': {'$regex': pattern, '$options': 'i'}},
+            {'customer_doc.last_name': {'$regex': pattern, '$options': 'i'}},
+            {'customer_doc.mobile': {'$regex': pattern, '$options': 'i'}},
+        ]
+    if consent_filter == 'true':
+        customer_match['customer_doc.whatsapp_consent'] = True
+    elif consent_filter == 'false':
+        customer_match['customer_doc.whatsapp_consent'] = {'$ne': True}
+
+    post_followup_match = {}
+    if status_filter:
+        post_followup_match['business_status'] = status_filter
+    if reason_filter:
+        post_followup_match['latest_followup.reason'] = reason_filter
+    if returned_filter in ('yes', 'true'):
+        post_followup_match['latest_followup.returned_at'] = {'$ne': None}
+    elif returned_filter in ('no', 'false'):
+        post_followup_match['latest_followup.returned_at'] = None
+
+    contacted = {
+        '$ne': [{'$ifNull': ['$latest_followup._id', None]}, None]
+    }
+    status = {'$ifNull': ['$latest_followup.followup_status', 'not_contacted']}
+    returned = {
+        '$ne': [{'$ifNull': ['$latest_followup.returned_at', None]}, None]
+    }
+    metric_group = {
+        '_id': None,
+        'inactive': {'$sum': 1},
+        'contacted': {'$sum': {'$cond': [contacted, 1, 0]}},
+        'sent': {'$sum': {'$cond': [
+            {'$in': [status, ['accepted', 'sent', 'delivered', 'read']]}, 1, 0,
+        ]}},
+        'delivered': {'$sum': {'$cond': [
+            {'$in': [status, ['delivered', 'read']]}, 1, 0,
+        ]}},
+        'read': {'$sum': {'$cond': [{'$eq': [status, 'read']}, 1, 0]}},
+        'failed': {'$sum': {'$cond': [{'$eq': [status, 'failed']}, 1, 0]}},
+        'returned': {'$sum': {'$cond': [returned, 1, 0]}},
+    }
+
+    row_pipeline = [
+        {'$sort': {
+            'customer_doc.first_name': 1,
+            'customer_doc.last_name': 1,
+            '_id': 1,
+        }},
+        {'$skip': (page - 1) * per_page},
+        {'$limit': per_page},
+        {'$lookup': {
+            'from': 'branches',
+            'localField': 'branch',
+            'foreignField': '_id',
+            'as': 'branch_docs',
+        }},
+        {'$lookup': {
+            'from': 'invoices',
+            'localField': 'latest_followup.return_invoice',
+            'foreignField': '_id',
+            'as': 'return_invoice_docs',
+        }},
+    ]
+
+    pipeline = [
+        {'$match': bill_match},
+        {'$sort': {'bill_date': -1}},
+        {'$lookup': {
+            'from': 'invoices',
+            'localField': '_id',
+            'foreignField': 'bill',
+            'as': 'invoice_docs',
+        }},
+        {'$match': {'$or': [
+            {'invoice_docs.0': {'$exists': False}},
+            {'invoice_docs.invoice_status': 'finalized'},
+        ]}},
+        {'$group': {
+            '_id': '$customer',
+            'bill_id': {'$first': '$_id'},
+            'bill_number': {'$first': '$bill_number'},
+            'visited_at': {'$first': '$bill_date'},
+            'branch': {'$first': '$branch'},
+            'items': {'$first': '$items'},
+            'invoice_docs': {'$first': '$invoice_docs'},
+        }},
+        {'$match': {'visited_at': visit_match}},
+        {'$lookup': {
+            'from': 'customers',
+            'localField': '_id',
+            'foreignField': '_id',
+            'as': 'customer_doc',
+        }},
+        {'$unwind': '$customer_doc'},
+        {'$match': customer_match},
+        {'$lookup': {
+            'from': 'customer_followups',
+            'localField': '_id',
+            'foreignField': 'customer',
+            'as': 'followup_docs',
+        }},
+        {'$addFields': {
+            'followup_docs': {'$filter': {
+                'input': '$followup_docs',
+                'as': 'followup',
+                'cond': {'$eq': ['$$followup.branch', '$branch']},
+            }},
+        }},
+        {'$unwind': {
+            'path': '$followup_docs',
+            'preserveNullAndEmptyArrays': True,
+        }},
+        {'$sort': {'_id': 1, 'followup_docs.created_at': -1}},
+        {'$group': {
+            '_id': '$_id',
+            'bill_id': {'$first': '$bill_id'},
+            'bill_number': {'$first': '$bill_number'},
+            'visited_at': {'$first': '$visited_at'},
+            'branch': {'$first': '$branch'},
+            'items': {'$first': '$items'},
+            'invoice_docs': {'$first': '$invoice_docs'},
+            'customer_doc': {'$first': '$customer_doc'},
+            'latest_followup': {'$first': '$followup_docs'},
+        }},
+        {'$addFields': {
+            'business_status': {'$cond': [
+                {'$ne': [
+                    {'$ifNull': ['$latest_followup.returned_at', None]}, None,
+                ]},
+                'returned',
+                {'$ifNull': [
+                    '$latest_followup.followup_status', 'not_contacted',
+                ]},
+            ]},
+        }},
+    ]
+    if post_followup_match:
+        pipeline.append({'$match': post_followup_match})
+    pipeline.append({'$facet': {
+        'rows': row_pipeline,
+        'metrics': [{'$group': metric_group}],
+    }})
+
+    result = list(Bill._get_collection().aggregate(pipeline, allowDiskUse=True))
+    return result[0] if result else {'rows': [], 'metrics': []}
+
+
 def _metrics(rows):
     contacted = [row for row in rows if row['follow_up']]
     sent = [
@@ -181,91 +438,97 @@ def list_customer_followups(current_user=None):
             return jsonify({'error': 'Custom date range is invalid.'}), 400
 
         search = str(request.args.get('search', '') or '').strip()
-        query = Customer.objects(branch__ne=None, merged_into=None)
-        query = apply_branch_scope(query, branch, current_user)
-        if search:
-            query = query.filter(
-                Q(first_name__icontains=search)
-                | Q(last_name__icontains=search)
-                | Q(mobile__icontains=search)
-            )
-        customers = list(query.order_by('first_name', 'last_name'))
-        customer_ids = [customer.id for customer in customers]
-        snapshots = inactivity_snapshot(branch, current_user, customer_ids)
-        followups = _latest_followups(customer_ids, branch, current_user)
-
         consent_filter = request.args.get('consent')
         status_filter = str(request.args.get('followup_status', '') or '').strip()
         returned_filter = str(request.args.get('returned', '') or '').strip().lower()
         reason_filter = str(request.args.get('reason', '') or '').strip()
-        rows = []
-        for customer in customers:
-            customer_id = str(customer.id)
-            snapshot = snapshots.get(customer_id)
-            if not snapshot or snapshot['days_since_last_visit'] < min_days:
-                continue
-            visit_date = snapshot['visited_at'].date()
-            if last_visit_from and visit_date < last_visit_from:
-                continue
-            if last_visit_to and visit_date > last_visit_to:
-                continue
-            follow_up = followups.get(customer_id)
-            business_status = _business_status(follow_up)
-            if status_filter and business_status != status_filter:
-                continue
-            if reason_filter and (not follow_up or follow_up.reason != reason_filter):
-                continue
-            if returned_filter in ('yes', 'true') and not (follow_up and follow_up.returned_at):
-                continue
-            if returned_filter in ('no', 'false') and follow_up and follow_up.returned_at:
-                continue
-            if consent_filter == 'true' and customer.whatsapp_consent is not True:
-                continue
-            if consent_filter == 'false' and customer.whatsapp_consent is True:
-                continue
+        page = max(1, int(request.args.get('page', 1)))
+        per_page = max(1, min(int(request.args.get('per_page', 100)), 200))
+        result = _aggregated_followup_page(
+            branch,
+            current_user,
+            min_days=min_days,
+            last_visit_from=last_visit_from,
+            last_visit_to=last_visit_to,
+            search=search,
+            consent_filter=consent_filter,
+            status_filter=status_filter,
+            returned_filter=returned_filter,
+            reason_filter=reason_filter,
+            page=page,
+            per_page=per_page,
+        )
 
-            normalized_phone = normalize_indian_campaign_phone(customer.mobile)
-            invoice = snapshot['invoice']
+        today_ist = (datetime.utcnow() + IST_OFFSET).date()
+        rows = []
+        for item in result.get('rows', []):
+            customer = item.get('customer_doc') or {}
+            customer_id = str(item.get('_id'))
+            mobile = customer.get('mobile')
+            normalized_phone = normalize_indian_campaign_phone(mobile)
+            invoice_docs = item.get('invoice_docs') or []
+            invoice = next((
+                value for value in invoice_docs
+                if value.get('invoice_status') == 'finalized'
+            ), None)
+            visited_at = item.get('visited_at')
+            visit_date = (visited_at + IST_OFFSET).date()
+            service_names = []
+            for service in item.get('items') or []:
+                if service.get('item_type') not in ('service', 'package'):
+                    continue
+                name = str(service.get('name') or '').strip()
+                if name and name not in service_names:
+                    service_names.append(name)
+            branch_doc = (item.get('branch_docs') or [{}])[0]
+            return_invoice = (item.get('return_invoice_docs') or [None])[0]
+            follow_up = _followup_mapping_payload(
+                item.get('latest_followup'), return_invoice
+            )
             row = {
                 'customer_id': customer_id,
-                'customer_name': _customer_name(customer),
-                'first_name': customer.first_name or '',
-                'mobile': customer.mobile,
-                'last_visit_at': _iso(snapshot['visited_at']),
-                'days_since_last_visit': snapshot['days_since_last_visit'],
-                'last_invoice_id': str(invoice.id) if invoice else None,
-                'last_invoice_number': invoice.invoice_number if invoice else None,
-                'last_services': snapshot['services'],
+                'customer_name': (
+                    f"{customer.get('first_name') or ''} "
+                    f"{customer.get('last_name') or ''}"
+                ).strip() or 'Customer',
+                'first_name': customer.get('first_name') or '',
+                'mobile': mobile,
+                'last_visit_at': _iso(visited_at),
+                'days_since_last_visit': max(0, (today_ist - visit_date).days),
+                'last_invoice_id': str(invoice.get('_id')) if invoice else None,
+                'last_invoice_number': (
+                    invoice.get('invoice_number') if invoice else None
+                ),
+                'last_services': service_names,
                 'last_branch': {
-                    'id': str(snapshot['bill'].branch.id) if snapshot['bill'].branch else None,
-                    'name': snapshot['bill'].branch.name if snapshot['bill'].branch else 'Unknown',
+                    'id': str(item.get('branch')) if item.get('branch') else None,
+                    'name': branch_doc.get('name') or 'Unknown',
                 },
-                'whatsapp_consent': customer.whatsapp_consent is True,
+                'whatsapp_consent': customer.get('whatsapp_consent') is True,
                 'valid_whatsapp_phone': bool(normalized_phone),
                 'whatsapp_eligible': bool(
-                    customer.whatsapp_consent is True and normalized_phone
+                    customer.get('whatsapp_consent') is True and normalized_phone
                 ),
-                'follow_up': _followup_payload(follow_up),
+                'follow_up': follow_up,
             }
             rows.append(row)
 
-        page = max(1, int(request.args.get('page', 1)))
-        per_page = max(1, min(int(request.args.get('per_page', 100)), 200))
-        start = (page - 1) * per_page
-        paginated = rows[start:start + per_page]
+        counts = (result.get('metrics') or [{}])[0]
+        metrics = _metrics_from_counts(counts)
         return jsonify({
-            'customers': paginated,
-            'count': len(paginated),
-            'total': len(rows),
+            'customers': rows,
+            'count': len(rows),
+            'total': metrics['inactive'],
             'page': page,
             'per_page': per_page,
-            'metrics': _metrics(rows),
+            'metrics': metrics,
             'reasons': FOLLOWUP_REASON_LABELS,
             'sms_configured': False,
         })
     except ValueError as exc:
         return jsonify({'error': str(exc)}), 400
     except Exception as exc:
+        print(f"[CUSTOMER_FOLLOWUP] List failed: {type(exc).__name__}: {exc}")
         return jsonify({'error': 'Customer follow-up data could not be loaded.'}), 500
 
 
