@@ -13,6 +13,7 @@ from models import CampaignWhatsAppRecipient, OfferCampaign
 
 GENERAL_CAMPAIGN_TEMPLATE_NAME = 'priyanka_promotional_offer'
 BIRTHDAY_CAMPAIGN_TEMPLATE_NAME = 'priyanka_birthday_offer'
+FOLLOWUP_CAMPAIGN_TEMPLATE_NAME = 'priyanka_customer_followup'
 CAMPAIGN_TEMPLATE_LANGUAGE = 'en_US'
 CAMPAIGN_TEMPLATE_CONFIG = {
     'general': {
@@ -22,6 +23,11 @@ CAMPAIGN_TEMPLATE_CONFIG = {
     },
     'birthday': {
         'name': BIRTHDAY_CAMPAIGN_TEMPLATE_NAME,
+        'language': CAMPAIGN_TEMPLATE_LANGUAGE,
+        'body_parameter_count': 1,
+    },
+    'followup': {
+        'name': FOLLOWUP_CAMPAIGN_TEMPLATE_NAME,
         'language': CAMPAIGN_TEMPLATE_LANGUAGE,
         'body_parameter_count': 1,
     },
@@ -114,12 +120,12 @@ def validate_campaign_template(template, campaign_type, media_asset_id):
     expected_parameters = (
         ['1'] if config['body_parameter_count'] == 1 else []
     )
-    return (
-        image_headers == 1
-        and body_components == 1
-        and bool(media_asset_id)
-        and body_parameters == expected_parameters
+    header_valid = (
+        image_headers == 1 and bool(media_asset_id)
+        if campaign_type in ('general', 'birthday')
+        else image_headers == 0 and not media_asset_id
     )
+    return header_valid and body_components == 1 and body_parameters == expected_parameters
 
 
 def build_campaign_request_hash(
@@ -142,7 +148,9 @@ def _reference_id(value):
     return ObjectId(str(getattr(value, 'id', value)))
 
 
-def reserve_campaign_recipients(campaign, eligible, media_asset, account):
+def reserve_campaign_recipients(
+    campaign, eligible, media_asset, account, *, followups_by_customer=None,
+):
     """Idempotently persist every eligible recipient in bounded DB-write chunks."""
     collection = CampaignWhatsAppRecipient._get_collection()
     now = datetime.utcnow()
@@ -158,10 +166,12 @@ def reserve_campaign_recipients(campaign, eligible, media_asset, account):
         operations = []
 
     campaign_id = _reference_id(campaign)
-    media_asset_id = _reference_id(media_asset)
+    media_asset_id = _reference_id(media_asset) if media_asset else None
+    followups_by_customer = followups_by_customer or {}
     for customer, normalized_phone in eligible:
         customer_id = _reference_id(customer)
         branch = campaign.branch or getattr(customer, 'branch', None)
+        follow_up = followups_by_customer.get(str(customer_id))
         document = {
             '_id': ObjectId(),
             'campaign': campaign_id,
@@ -171,7 +181,6 @@ def reserve_campaign_recipients(campaign, eligible, media_asset, account):
             'phone_number_id': account['phone_number_id'],
             'template_name': campaign.template_name,
             'language_code': campaign.language_code,
-            'media_asset': media_asset_id,
             'normalized_recipient': normalized_phone,
             'status': 'queued',
             'attempt_count': 0,
@@ -179,6 +188,10 @@ def reserve_campaign_recipients(campaign, eligible, media_asset, account):
             'updated_at': now,
             'status_updated_at': now,
         }
+        if media_asset_id:
+            document['media_asset'] = media_asset_id
+        if follow_up:
+            document['follow_up'] = _reference_id(follow_up)
         operations.append(UpdateOne(
             {
                 'campaign': campaign_id,
@@ -279,12 +292,19 @@ def claim_campaign(worker_id, campaign_id=None):
 def expire_ambiguous_recipient_claims(campaign):
     """Never resend a claim whose worker died at an unknown point in the send."""
     now = datetime.utcnow()
-    result = CampaignWhatsAppRecipient._get_collection().update_many(
-        {
-            'campaign': _reference_id(campaign),
-            'status': 'processing',
-            'lease_expires_at': {'$lte': now},
-        },
+    collection = CampaignWhatsAppRecipient._get_collection()
+    query = {
+        'campaign': _reference_id(campaign),
+        'status': 'processing',
+        'lease_expires_at': {'$lte': now},
+    }
+    expired_ids = [
+        item['_id']
+        for item in collection.find(query, {'_id': 1})
+        if isinstance(item, dict) and item.get('_id')
+    ]
+    result = collection.update_many(
+        query,
         {
             '$set': {
                 'status': 'unknown',
@@ -296,6 +316,14 @@ def expire_ambiguous_recipient_claims(campaign):
             '$unset': {'worker_lease_id': '', 'lease_expires_at': ''},
         },
     )
+    if expired_ids:
+        for recipient in CampaignWhatsAppRecipient.objects(id__in=expired_ids):
+            _sync_followup_status(
+                recipient,
+                'unknown',
+                error_code='worker_interrupted',
+                error_message='Worker stopped while delivery outcome was unknown.',
+            )
     return result.modified_count
 
 
@@ -317,7 +345,40 @@ def claim_queued_recipient(campaign, worker_id):
         sort=[('created_at', 1)],
         return_document=ReturnDocument.AFTER,
     )
-    return CampaignWhatsAppRecipient.objects(id=document['_id']).first() if document else None
+    recipient = CampaignWhatsAppRecipient.objects(id=document['_id']).first() if document else None
+    if recipient:
+        _sync_followup_status(recipient, 'processing')
+    return recipient
+
+
+def _sync_followup_status(
+    recipient, status, *, message_id=None, error_code='', error_message='',
+):
+    """Mirror queue/webhook state without making it the return-outcome source."""
+    follow_up = getattr(recipient, 'follow_up', None)
+    if not follow_up:
+        return
+    now = datetime.utcnow()
+    update = {
+        'set__followup_status': status,
+        'set__updated_at': now,
+    }
+    if message_id:
+        update['set__meta_message_id'] = message_id
+    if status in ('accepted', 'sent', 'delivered', 'read'):
+        update['set__followup_sent_at'] = (
+            getattr(follow_up, 'followup_sent_at', None) or now
+        )
+    if status == 'delivered':
+        update['set__delivered_at'] = getattr(follow_up, 'delivered_at', None) or now
+    elif status == 'read':
+        update['set__delivered_at'] = getattr(follow_up, 'delivered_at', None) or now
+        update['set__read_at'] = getattr(follow_up, 'read_at', None) or now
+    elif status == 'failed':
+        update['set__failed_at'] = now
+        update['set__failure_code'] = str(error_code or 'delivery_failed')[:100]
+        update['set__failure_message'] = str(error_message or '')[:500]
+    follow_up.update(**update)
 
 
 def set_recipient_status(recipient, status, *, message_id=None, error_code='', error_message=''):
@@ -343,6 +404,13 @@ def set_recipient_status(recipient, status, *, message_id=None, error_code='', e
         recipient.meta_message_id = message_id
     recipient.error_code = str(error_code)[:100] if error_code else None
     recipient.error_message = str(error_message)[:500] if error_message else None
+    _sync_followup_status(
+        recipient,
+        status,
+        message_id=message_id,
+        error_code=error_code,
+        error_message=error_message,
+    )
 
 
 def release_campaign_lease(campaign):
@@ -426,5 +494,12 @@ def update_campaign_recipient_status(
     ).modify(new=True, **update)
     if not recipient:
         return False
+    _sync_followup_status(
+        recipient,
+        new_status,
+        message_id=message_id,
+        error_code=error_code,
+        error_message=error_message,
+    )
     refresh_campaign_aggregates(recipient.campaign)
     return True

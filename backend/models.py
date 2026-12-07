@@ -1063,6 +1063,100 @@ class DiscountApprovalRequest(Document):
     created_at = DateTimeField(default=datetime.utcnow)
     updated_at = DateTimeField(default=datetime.utcnow)
 
+# Customer Follow-Up Models
+class CustomerFollowUp(Document):
+    """Durable customer re-engagement audit linked to the shared WhatsApp queue."""
+    meta = {
+        'collection': 'customer_followups',
+        'indexes': [
+            {'fields': ['branch', '-created_at']},
+            {'fields': ['customer', '-created_at']},
+            {'fields': ['followup_status', '-created_at']},
+            {'fields': ['meta_message_id'], 'unique': True, 'sparse': True},
+            {
+                'fields': ['client_request_id', 'customer'],
+                'unique': True,
+            },
+            {'fields': ['returned_at', 'followup_sent_at']},
+        ],
+    }
+
+    customer = ReferenceField('Customer', required=True)
+    branch = ReferenceField('Branch', required=True)
+    campaign = ReferenceField('OfferCampaign')
+    campaign_recipient = ReferenceField('CampaignWhatsAppRecipient')
+    client_request_id = StringField(required=True, max_length=36)
+
+    reference_last_visit_at = DateTimeField(required=True)
+    reference_last_invoice = ReferenceField('Invoice')
+
+    reason = StringField(max_length=40, choices=[
+        'changed_location', 'not_satisfied', 'pricing_concern',
+        'busy_schedule', 'another_salon', 'other',
+    ])
+    reason_notes = StringField(max_length=1000)
+    reason_recorded_by = StringField(max_length=64)
+    reason_recorded_by_name = StringField(max_length=200)
+    reason_recorded_at = DateTimeField()
+
+    channel = StringField(
+        required=True,
+        max_length=20,
+        choices=['whatsapp', 'sms'],
+        default='whatsapp',
+    )
+    followup_status = StringField(
+        required=True,
+        max_length=20,
+        choices=[
+            'not_contacted', 'queued', 'processing', 'accepted', 'sent',
+            'delivered', 'read', 'failed', 'unknown',
+        ],
+        default='not_contacted',
+    )
+    followup_sent_at = DateTimeField()
+    template_name = StringField(max_length=100)
+    language_code = StringField(max_length=20)
+    meta_message_id = StringField(max_length=200)
+    delivered_at = DateTimeField()
+    read_at = DateTimeField()
+    failed_at = DateTimeField()
+    failure_code = StringField(max_length=100)
+    failure_message = StringField(max_length=500)
+
+    returned_at = DateTimeField()
+    return_invoice = ReferenceField('Invoice')
+
+    created_by = StringField(max_length=64)
+    created_by_name = StringField(max_length=200)
+    created_at = DateTimeField(default=datetime.utcnow)
+    updated_at = DateTimeField(default=datetime.utcnow)
+
+
+class CustomerFollowUpReasonAudit(Document):
+    """Append-only audit of follow-up reason changes."""
+    meta = {
+        'collection': 'customer_followup_reason_audits',
+        'indexes': [
+            {'fields': ['follow_up', '-created_at']},
+            {'fields': ['customer', '-created_at']},
+            {'fields': ['branch', '-created_at']},
+        ],
+    }
+
+    follow_up = ReferenceField('CustomerFollowUp', required=True)
+    customer = ReferenceField('Customer', required=True)
+    branch = ReferenceField('Branch', required=True)
+    previous_reason = StringField(max_length=40)
+    previous_notes = StringField(max_length=1000)
+    reason = StringField(required=True, max_length=40)
+    reason_notes = StringField(max_length=1000)
+    recorded_by = StringField(required=True, max_length=64)
+    recorded_by_name = StringField(max_length=200)
+    recorded_by_role = StringField(max_length=20)
+    created_at = DateTimeField(default=datetime.utcnow)
+
+
 # Offer Campaign Model
 class OfferCampaign(Document):
     meta = {
@@ -1079,7 +1173,11 @@ class OfferCampaign(Document):
     image_data = StringField()  # base64 encoded image
     image_mime_type = StringField()  # e.g. 'image/jpeg'
     filter_type = StringField()  # 'all', 'top10_revenue', 'top10_visits', 'gender_female', 'gender_male', 'inactive'
-    campaign_type = StringField(max_length=20, choices=['general', 'birthday'], default='general')
+    campaign_type = StringField(
+        max_length=20,
+        choices=['general', 'birthday', 'followup'],
+        default='general',
+    )
     branch = ReferenceField('Branch')
     client_request_id = StringField(max_length=36)
     request_hash = StringField(max_length=64)
@@ -1130,6 +1228,7 @@ class CampaignWhatsAppRecipient(Document):
             {'fields': ['campaign', 'status']},
             {'fields': ['status', 'lease_expires_at']},
             {'fields': ['customer', '-created_at']},
+            {'fields': ['follow_up'], 'unique': True, 'sparse': True},
         ],
     }
 
@@ -1140,7 +1239,8 @@ class CampaignWhatsAppRecipient(Document):
     phone_number_id = StringField(required=True, max_length=32)
     template_name = StringField(required=True, max_length=100)
     language_code = StringField(required=True, max_length=20)
-    media_asset = ReferenceField('WhatsAppMediaAsset', required=True)
+    media_asset = ReferenceField('WhatsAppMediaAsset')
+    follow_up = ReferenceField('CustomerFollowUp')
     normalized_recipient = StringField(required=True, max_length=15)
     status = StringField(
         required=True,

@@ -25,6 +25,7 @@ const MissedEnquiries = lazyWithRetry(() => import('./components/MissedEnquiries
 const CustomerLifecycleReport = lazyWithRetry(() => import('./components/CustomerLifecycleReport'))
 const Feedback = lazyWithRetry(() => import('./components/Feedback'))
 const ServiceRecovery = lazyWithRetry(() => import('./components/ServiceRecovery'))
+const CustomerFollowUp = lazyWithRetry(() => import('./components/CustomerFollowUp'))
 const DiscountApprovals = lazyWithRetry(() => import('./components/DiscountApprovals'))
 const ApprovalCodes = lazyWithRetry(() => import('./components/ApprovalCodes'))
 const OfferCampaigns = lazyWithRetry(() => import('./components/OfferCampaigns'))
@@ -194,6 +195,11 @@ function AppContent() {
             {activePage === 'service-recovery' && (
               <RequireRole roles={['manager', 'owner']}>
                 <ServiceRecovery key="service-recovery" />
+              </RequireRole>
+            )}
+            {activePage === 'customer-follow-up' && (
+              <RequireRole roles={['manager', 'owner']}>
+                <CustomerFollowUp key="customer-follow-up" />
               </RequireRole>
             )}
             {activePage === 'discount-approvals' && (

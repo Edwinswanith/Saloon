@@ -622,7 +622,7 @@ def _get_approved_campaign_template(
     return config, template
 
 
-def _birthday_first_name(recipient):
+def _campaign_first_name(recipient):
     customer = getattr(recipient, 'customer', None)
     first_name = str(getattr(customer, 'first_name', '') or '').strip()
     return first_name or 'Customer'
@@ -902,27 +902,29 @@ def _process_campaign_batch(campaign_id=None):
         _get_approved_campaign_template(
             service, campaign_type, media_asset_id
         )
-        media_asset = _find_scoped_media_asset(
-            media_asset_id,
-            f'production:{SALON_PRODUCTION_WABA_ID}',
-            campaign.branch,
-        )
-        if not media_asset:
-            raise MetaWhatsAppError(
-                'The private promotional image is unavailable.',
-                http_status=404,
-                code='campaign_media_unavailable',
+        media_id = None
+        if campaign_type in ('general', 'birthday'):
+            media_asset = _find_scoped_media_asset(
+                media_asset_id,
+                f'production:{SALON_PRODUCTION_WABA_ID}',
+                campaign.branch,
             )
-        media_id = campaign.meta_media_id or service.upload_image(
-            _read_stored_image(media_asset), media_asset.content_type
-        )
-        if not campaign.meta_media_id:
-            campaign.update(
-                set__meta_media_id=media_id,
-                set__media_uploaded_at=datetime.utcnow(),
-                set__updated_at=datetime.utcnow(),
+            if not media_asset:
+                raise MetaWhatsAppError(
+                    'The private promotional image is unavailable.',
+                    http_status=404,
+                    code='campaign_media_unavailable',
+                )
+            media_id = campaign.meta_media_id or service.upload_image(
+                _read_stored_image(media_asset), media_asset.content_type
             )
-            campaign.meta_media_id = media_id
+            if not campaign.meta_media_id:
+                campaign.update(
+                    set__meta_media_id=media_id,
+                    set__media_uploaded_at=datetime.utcnow(),
+                    set__updated_at=datetime.utcnow(),
+                )
+                campaign.meta_media_id = media_id
     except (MetaWhatsAppError, R2MediaError) as exc:
         _pause_worker_campaign(campaign, exc, service)
         return {
@@ -973,10 +975,12 @@ def _process_campaign_batch(campaign_id=None):
                     http_status=422,
                     code='configuration_invalid',
                 )
-            send_options = {'media_id': media_id}
-            if campaign_type == 'birthday':
+            send_options = {}
+            if media_id:
+                send_options['media_id'] = media_id
+            if campaign_type in ('birthday', 'followup'):
                 send_options['body_parameters'] = [
-                    _birthday_first_name(recipient)
+                    _campaign_first_name(recipient)
                 ]
             result = service.send_template(
                 recipient.normalized_recipient,
@@ -1174,6 +1178,8 @@ def get_campaigns(current_user=None):
         query = apply_branch_scope(query, branch, current_user)
         if campaign_type:
             query = query.filter(campaign_type=campaign_type)
+        else:
+            query = query.filter(campaign_type__in=['general', 'birthday'])
         
         campaigns = list(query.order_by('-created_at').limit(50))
         

@@ -25,6 +25,7 @@ from .manager_routes import manager_bp
 from .missed_enquiry_routes import missed_enquiry_bp
 from .service_recovery_routes import service_recovery_bp
 from .customer_lifecycle_routes import customer_lifecycle_bp
+from .customer_followup_routes import customer_followup_bp
 from .discount_approval_routes import discount_approval_bp
 from .branch_routes import branch_bp
 from .leave_routes import leave_bp
@@ -63,6 +64,7 @@ def register_routes(app):
     app.register_blueprint(missed_enquiry_bp, url_prefix='/api/missed-enquiries')
     app.register_blueprint(service_recovery_bp, url_prefix='/api/service-recovery')
     app.register_blueprint(customer_lifecycle_bp, url_prefix='/api/customer-lifecycle')
+    app.register_blueprint(customer_followup_bp, url_prefix='/api/customer-followups')
     app.register_blueprint(discount_approval_bp, url_prefix='/api/discount-approvals')
     app.register_blueprint(branch_bp, url_prefix='/api')
     app.register_blueprint(leave_bp, url_prefix='/api/leaves')

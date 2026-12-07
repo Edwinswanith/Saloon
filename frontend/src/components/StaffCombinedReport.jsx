@@ -101,16 +101,16 @@ const StaffCombinedReport = ({ setActivePage }) => {
       }
       const data = await response.json()
       
-      // Transform data to match table structure
-      // Calculate total bills from services (approximate: 1 bill per service for simplicity)
-      // In a real scenario, you'd need to count unique bills
+      // Transform the exact staff metrics returned by the dashboard API.
       const transformedData = (Array.isArray(data) ? data : []).map(staff => ({
         id: staff.staff_id,
         staff: staff.staff_name,
         totalSale: staff.total_revenue || 0,
-        totalBills: staff.total_services || 0, // Using services as approximate bill count
-        avgBillValue: staff.total_services > 0 ? (staff.total_revenue / staff.total_services) : 0,
-        totalServices: staff.total_services || 0,
+        totalBills: staff.bill_count || 0,
+        customerCount: staff.customer_count || 0,
+        avgBillValue: staff.bill_count > 0 ? (staff.total_revenue / staff.bill_count) : 0,
+        totalServices: staff.service_count || 0,
+        topServices: staff.top_services || [],
         commissionEarned: staff.commission_earned || 0,
         completedAppointments: staff.completed_appointments || 0
       }))
@@ -195,7 +195,7 @@ const StaffCombinedReport = ({ setActivePage }) => {
           <h2 className="section-title">Staff Summary</h2>
           <div className="table-container">
             {loading ? (
-              <TableSkeleton rows={10} columns={5} />
+              <TableSkeleton rows={10} columns={7} />
             ) : staffSummary.length === 0 ? (
               <EmptyTable 
                 title="No staff data found" 
@@ -208,6 +208,8 @@ const StaffCombinedReport = ({ setActivePage }) => {
                     <th>Staff</th>
                     <th>Total Sale (₹)</th>
                     <th>Total Bills</th>
+                    <th>Customers</th>
+                    <th>Top Services</th>
                     <th>Avg. Bill Value (₹)</th>
                     <th>Details</th>
                   </tr>
@@ -218,6 +220,8 @@ const StaffCombinedReport = ({ setActivePage }) => {
                       <td className="staff-name">{staff.staff}</td>
                       <td>₹{staff.totalSale.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
                       <td>{staff.totalBills}</td>
+                      <td>{staff.customerCount}</td>
+                      <td>{staff.topServices.map(service => `${service.name} (${service.count})`).join(', ') || 'No services'}</td>
                       <td>₹{staff.avgBillValue.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
                       <td>
                         <button 
@@ -291,17 +295,21 @@ const StaffCombinedReport = ({ setActivePage }) => {
                       }}>
                         <div className="detail-item" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                           <span className="detail-label" style={{ fontWeight: '500', color: '#6b7280' }}>Total Revenue:</span>
-                          <span className="detail-value" style={{ fontWeight: '600', color: '#1f2937' }}>₹{staffDetails.revenue?.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) || '0.00'}</span>
+                          <span className="detail-value" style={{ fontWeight: '600', color: '#1f2937' }}>₹{selectedStaff?.totalSale?.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) || '0.00'}</span>
                         </div>
                         <div className="detail-item" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                           <span className="detail-label" style={{ fontWeight: '500', color: '#6b7280' }}>Services Count:</span>
-                          <span className="detail-value" style={{ fontWeight: '600', color: '#1f2937' }}>{staffDetails.services_count || 0}</span>
+                          <span className="detail-value" style={{ fontWeight: '600', color: '#1f2937' }}>{selectedStaff?.totalServices || 0}</span>
                         </div>
                         {selectedStaff && (
                           <>
                             <div className="detail-item" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                               <span className="detail-label" style={{ fontWeight: '500', color: '#6b7280' }}>Total Bills:</span>
                               <span className="detail-value" style={{ fontWeight: '600', color: '#1f2937' }}>{selectedStaff.totalBills}</span>
+                            </div>
+                            <div className="detail-item" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                              <span className="detail-label" style={{ fontWeight: '500', color: '#6b7280' }}>Customers Attended:</span>
+                              <span className="detail-value" style={{ fontWeight: '600', color: '#1f2937' }}>{selectedStaff.customerCount}</span>
                             </div>
                             <div className="detail-item" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                               <span className="detail-label" style={{ fontWeight: '500', color: '#6b7280' }}>Avg. Bill Value:</span>
@@ -318,6 +326,18 @@ const StaffCombinedReport = ({ setActivePage }) => {
                           </>
                         )}
                       </div>
+                      {selectedStaff?.topServices?.length > 0 && (
+                        <div style={{ marginTop: '16px' }}>
+                          <span style={{ display: 'block', marginBottom: '8px', fontWeight: '500', color: '#6b7280' }}>Most Performed Services:</span>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+                            {selectedStaff.topServices.map(service => (
+                              <span key={service.name} style={{ padding: '5px 8px', borderRadius: '6px', background: '#ecfdf5', color: '#047857', fontSize: '13px' }}>
+                                {service.name} ({service.count})
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     </div>
 
                     {staffDetails.services && staffDetails.services.length > 0 && (

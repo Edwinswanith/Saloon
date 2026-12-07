@@ -1378,15 +1378,17 @@ def inventory_report():
         return response, 500
 
 @report_bp.route('/staff-combined', methods=['GET'])
-def staff_combined_report():
+@require_role('manager', 'owner')
+def staff_combined_report(current_user=None):
     """Combined staff performance and bill report"""
     try:
         start_date = request.args.get('start_date')
         end_date = request.args.get('end_date')
         staff_id = request.args.get('staff_id')
 
+        branch = get_selected_branch(request, current_user)
         query = Bill.objects.filter(is_deleted=False)
-        query = apply_branch_scope(query, None, None)
+        query = apply_branch_scope(query, branch, current_user)
 
         if start_date:
             start = datetime.strptime(start_date, '%Y-%m-%d')

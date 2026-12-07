@@ -20,6 +20,7 @@ from utils.invoice_whatsapp import (
     mark_invoice_shared,
     try_send_paid_invoice_whatsapp,
 )
+from utils.customer_followup import mark_return_for_finalized_invoice
 
 # Customer Signature feature — acknowledgment statement shown above the pad.
 # Bump the version string (and add the old text to ACK_STATEMENT_TEXT below)
@@ -2570,6 +2571,13 @@ def submit_bill_signature(id, current_user=None):
         except Exception as audit_err:
             print(f"[SIGNATURE] Audit write failed for invoice {invoice.id}: {audit_err}")
             return jsonify({'error': 'Finalization saved but confirmation is still processing — please retry.'}), 500
+
+        # Return conversion is independent bookkeeping. A failure here must
+        # never roll back or fail a successfully finalized invoice.
+        try:
+            mark_return_for_finalized_invoice(invoice, bill)
+        except Exception as followup_err:
+            print(f"[CUSTOMER FOLLOW-UP] Return linkage deferred: {followup_err}")
 
         return jsonify(_finalize_result_with_whatsapp(invoice, bill))
     except Bill.DoesNotExist:

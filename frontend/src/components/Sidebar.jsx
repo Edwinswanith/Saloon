@@ -107,6 +107,7 @@ const Sidebar = ({
             { id: 'missed-enquiries', label: 'Missed Enquiries' },
             { id: 'feedback', label: 'Feedback' },
             { id: 'service-recovery', label: 'Service Recovery', requiresRole: ['manager', 'owner'] },
+            { id: 'customer-follow-up', label: 'Customer Follow-Up', requiresRole: ['manager', 'owner'] },
           ],
           expanded: expandedItems.customers,
         },

@@ -112,6 +112,9 @@ const ManagerOwnerDashboard = () => {
   const [alerts, setAlerts] = useState([])
   const [showStaffModal, setShowStaffModal] = useState(false)
   const [selectedStaff, setSelectedStaff] = useState(null)
+  const [staffBillDetails, setStaffBillDetails] = useState(null)
+  const [loadingStaffBills, setLoadingStaffBills] = useState(false)
+  const [staffBillError, setStaffBillError] = useState('')
   const [clientSource, setClientSource] = useState([])
   const [showOfferingModal, setShowOfferingModal] = useState(false)
   const [selectedOffering, setSelectedOffering] = useState(null)
@@ -696,6 +699,54 @@ const ManagerOwnerDashboard = () => {
     }
   }
 
+  const formatDateTime = (dateString) => {
+    if (!dateString) return 'N/A'
+    const date = new Date(dateString)
+    if (Number.isNaN(date.getTime())) return dateString
+    return date.toLocaleString('en-IN', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    })
+  }
+
+  const loadStaffBillDetails = async (staff) => {
+    setLoadingStaffBills(true)
+    setStaffBillError('')
+    setStaffBillDetails(null)
+    try {
+      const params = new URLSearchParams(getDateRange())
+      params.append('_t', Date.now())
+      const response = await apiGet(
+        `/api/dashboard/staff-performance/${staff.staff_id}/bills?${params}`
+      )
+      if (!response.ok) {
+        throw new Error(`Unable to load bill details (${response.status})`)
+      }
+      setStaffBillDetails(await response.json())
+    } catch (error) {
+      console.error('Error fetching staff bill details:', error)
+      setStaffBillError('Bill details could not be loaded. Please try again.')
+    } finally {
+      setLoadingStaffBills(false)
+    }
+  }
+
+  const handleOpenStaffDetails = (staff) => {
+    setSelectedStaff(staff)
+    setShowStaffModal(true)
+    loadStaffBillDetails(staff)
+  }
+
+  const handleCloseStaffDetails = () => {
+    setShowStaffModal(false)
+    setSelectedStaff(null)
+    setStaffBillDetails(null)
+    setStaffBillError('')
+  }
+
   const formatCurrency = (amount) => {
     return `₹ ${amount.toLocaleString('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 0 })}`
   }
@@ -708,6 +759,8 @@ const ManagerOwnerDashboard = () => {
     if (absValue >= 1000) return `\u20b9 ${(value / 1000).toFixed(0)}K`
     return `\u20b9 ${value}`
   }
+
+  const selectedPeriodLabel = FILTER_OPTIONS.find(option => option.value === filter)?.label || 'Selected Period'
 
   // Professional color scheme
   const COLORS = {
@@ -737,8 +790,6 @@ const ManagerOwnerDashboard = () => {
     .map(staff => ({
       name: staff.staff_name.length > 15 ? staff.staff_name.substring(0, 15) + '...' : staff.staff_name,
       revenue: staff.total_revenue,
-      services: staff.total_services,
-      appointments: staff.completed_appointments || 0,
     }))
 
   // Prepare top performer bar chart data (normalized to 0-100 for visual consistency, but show actual values in tooltips)
@@ -1255,7 +1306,7 @@ const ManagerOwnerDashboard = () => {
           <div className="staff-dashboard">
             {/* Staff Performance Panel */}
             <div className="staff-panel">
-              <div className="panel-header">Staff Performance (Branch)</div>
+              <div className="panel-header">Revenue by Staff</div>
               <div className="panel-content">
                 {loading ? (
                   <ChartSkeleton height={400} />
@@ -1303,18 +1354,6 @@ const ManagerOwnerDashboard = () => {
                         dataKey="revenue" 
                         fill="#10b981" 
                         name="Revenue"
-                        radius={[4, 4, 0, 0]}
-                      />
-                      <Bar 
-                        dataKey="services" 
-                        fill="#3b82f6" 
-                        name="Services"
-                        radius={[4, 4, 0, 0]}
-                      />
-                      <Bar 
-                        dataKey="appointments" 
-                        fill="#8b5cf6" 
-                        name="Appointments"
                         radius={[4, 4, 0, 0]}
                       />
                     </BarChart>
@@ -1531,7 +1570,10 @@ const ManagerOwnerDashboard = () => {
 
             {/* Employee Performance Table */}
             <div className="staff-panel full-width">
-              <div className="panel-header">Employee Performance</div>
+              <div className="panel-header staff-performance-header">
+                <span>Staff Performance Details</span>
+                <span className="staff-performance-period">{selectedPeriodLabel}</span>
+              </div>
               <div className="panel-content">
                 <div className="table-container">
                   <table className="employee-table">
@@ -1549,37 +1591,32 @@ const ManagerOwnerDashboard = () => {
                         </th>
                         <th>
                           <span className="th-content">
-                            <span>Item Count</span>
+                            <span>Revenue</span>
                           </span>
                         </th>
                         <th>
                           <span className="th-content">
-                            <span>Service</span>
+                            <span>Bills</span>
                           </span>
                         </th>
                         <th>
                           <span className="th-content">
-                            <span>Package</span>
+                            <span>Customers</span>
                           </span>
                         </th>
                         <th>
                           <span className="th-content">
-                            <span>Product</span>
+                            <span>Services</span>
                           </span>
                         </th>
                         <th>
                           <span className="th-content">
-                            <span>Membership</span>
+                            <span>Top Services</span>
                           </span>
                         </th>
                         <th>
                           <span className="th-content">
-                            <span>Total</span>
-                          </span>
-                        </th>
-                        <th>
-                          <span className="th-content">
-                            <span>Avg. Bill (₹)</span>
+                            <span>Avg. Bill</span>
                           </span>
                         </th>
                         <th>
@@ -1592,11 +1629,11 @@ const ManagerOwnerDashboard = () => {
                     <tbody>
                       {loading ? (
                         <tr>
-                          <td colSpan="11" className="empty-row">Loading...</td>
+                          <td colSpan="9" className="empty-row">Loading...</td>
                         </tr>
                       ) : staffPerformance.length === 0 ? (
                         <tr>
-                          <td colSpan="11" className="empty-row">No data available</td>
+                          <td colSpan="9" className="empty-row">No data available</td>
                         </tr>
                       ) : (
                         (() => {
@@ -1646,23 +1683,33 @@ const ManagerOwnerDashboard = () => {
                                     )}
                                   </div>
                                 </td>
-                                <td data-label="Item Count">{staff.total_services.toLocaleString()}</td>
-                                <td data-label="Service">{staff.service_count ? staff.service_count.toLocaleString() : '-'}</td>
-                                <td data-label="Package">{staff.package_count ? staff.package_count.toLocaleString() : '-'}</td>
-                                <td data-label="Product">{staff.product_count ? staff.product_count.toLocaleString() : '-'}</td>
-                                <td data-label="Membership">{staff.membership_count ? staff.membership_count.toLocaleString() : '-'}</td>
-                                <td className="amount-cell" data-label="Total">{formatCurrency(staff.total_revenue)}</td>
-                                <td className="amount-cell" data-label="Avg. Bill">{formatCurrency(staff.total_revenue / (staff.total_services || 1))}</td>
+                                <td className="amount-cell" data-label="Revenue">{formatCurrency(staff.total_revenue)}</td>
+                                <td data-label="Bills">{staff.bill_count || 0}</td>
+                                <td data-label="Customers">{staff.customer_count || 0}</td>
+                                <td data-label="Services">{staff.service_count || 0}</td>
+                                <td data-label="Top Services">
+                                  <div className="top-services-list">
+                                    {(staff.top_services || []).length > 0 ? (
+                                      staff.top_services.map(service => (
+                                        <span className="top-service-chip" key={`${staff.staff_id}-${service.name}`}>
+                                          {service.name} <b>{service.count}</b>
+                                        </span>
+                                      ))
+                                    ) : (
+                                      <span className="no-service-data">No services</span>
+                                    )}
+                                  </div>
+                                </td>
+                                <td className="amount-cell" data-label="Avg. Bill">
+                                  {formatCurrency(staff.total_revenue / (staff.bill_count || 1))}
+                                </td>
                                 <td data-label="Info">
                                   {isUnassigned ? (
                                     <span style={{ color: '#9ca3af' }}>—</span>
                                   ) : (
                                     <button
                                       className="info-btn"
-                                      onClick={() => {
-                                        setSelectedStaff(staff)
-                                        setShowStaffModal(true)
-                                      }}
+                                      onClick={() => handleOpenStaffDetails(staff)}
                                     >
                                       <FaInfoCircle className="info-icon" />
                                       <span>Info</span>
@@ -2670,9 +2717,17 @@ const ManagerOwnerDashboard = () => {
 
     {/* Staff Detail Modal */}
     {showStaffModal && selectedStaff && (
-      <div className="staff-modal-overlay" onClick={() => setShowStaffModal(false)}>
+      <div className="staff-modal-overlay" onClick={handleCloseStaffDetails}>
         <div className="staff-modal-content" onClick={(e) => e.stopPropagation()}>
-          <h2>{selectedStaff.staff_name} - Performance Details</h2>
+          <div className="staff-modal-heading">
+            <div>
+              <h2>{selectedStaff.staff_name} - Performance Details</h2>
+              <span>{selectedPeriodLabel}</span>
+            </div>
+            <button className="staff-modal-close" onClick={handleCloseStaffDetails} title="Close">
+              <FaTimes />
+            </button>
+          </div>
           <div className="staff-modal-body">
             <div className="staff-modal-grid">
               <div className="staff-modal-card">
@@ -2692,27 +2747,27 @@ const ManagerOwnerDashboard = () => {
 
               <div className="staff-modal-card">
                 <div className="staff-modal-card-header">
-                  <FaCut className="staff-modal-card-icon" />
-                  <h3>Services</h3>
+                  <FaClipboardList className="staff-modal-card-icon" />
+                  <h3>Bills</h3>
                 </div>
                 <div className="staff-modal-card-value">
-                  {selectedStaff.total_services}
+                  {staffBillDetails?.bill_count ?? selectedStaff.bill_count ?? 0}
                 </div>
                 <div className="staff-modal-card-subvalue">
-                  Total services completed
+                  In selected period
                 </div>
               </div>
 
               <div className="staff-modal-card">
                 <div className="staff-modal-card-header">
-                  <FaCalendar className="staff-modal-card-icon" />
-                  <h3>Appointments</h3>
+                  <FaUser className="staff-modal-card-icon" />
+                  <h3>Customers</h3>
                 </div>
                 <div className="staff-modal-card-value">
-                  {selectedStaff.completed_appointments}
+                  {selectedStaff.customer_count || 0}
                 </div>
                 <div className="staff-modal-card-subvalue">
-                  Completed appointments
+                  Unique customers attended
                 </div>
               </div>
 
@@ -2722,10 +2777,10 @@ const ManagerOwnerDashboard = () => {
                   <h3>Average Bill</h3>
                 </div>
                 <div className="staff-modal-card-value">
-                  {formatCurrency(selectedStaff.total_revenue / (selectedStaff.total_services || 1))}
+                  {formatCurrency(selectedStaff.total_revenue / (selectedStaff.bill_count || 1))}
                 </div>
                 <div className="staff-modal-card-subvalue">
-                  Per service
+                  Revenue per bill
                 </div>
               </div>
             </div>
@@ -2742,12 +2797,12 @@ const ManagerOwnerDashboard = () => {
                   <span className="summary-value">{formatCurrency(selectedStaff.total_revenue)}</span>
                 </div>
                 <div className="staff-modal-summary-item">
-                  <span className="summary-label">Total Services:</span>
-                  <span className="summary-value">{selectedStaff.total_services}</span>
+                  <span className="summary-label">Services Performed:</span>
+                  <span className="summary-value">{selectedStaff.service_count || 0}</span>
                 </div>
                 <div className="staff-modal-summary-item">
                   <span className="summary-label">Completed Appointments:</span>
-                  <span className="summary-value">{selectedStaff.completed_appointments}</span>
+                  <span className="summary-value">{selectedStaff.completed_appointments || 0}</span>
                 </div>
                 {selectedStaff.commission_earned && (
                   <div className="staff-modal-summary-item">
@@ -2756,6 +2811,77 @@ const ManagerOwnerDashboard = () => {
                   </div>
                 )}
               </div>
+            </div>
+
+            <div className="staff-modal-section">
+              <h3 className="staff-modal-section-title">Most Performed Services</h3>
+              <div className="staff-modal-service-list">
+                {(selectedStaff.top_services || []).length > 0 ? (
+                  selectedStaff.top_services.map((service, index) => (
+                    <div className="staff-modal-service-row" key={service.name}>
+                      <span className="staff-modal-service-rank">{index + 1}</span>
+                      <span className="staff-modal-service-name">{service.name}</span>
+                      <strong>{service.count} services</strong>
+                    </div>
+                  ))
+                ) : (
+                  <span className="no-service-data">No services recorded for this period.</span>
+                )}
+              </div>
+            </div>
+
+            <div className="staff-modal-section">
+              <div className="staff-bills-heading">
+                <div>
+                  <h3 className="staff-modal-section-title">Bills and Services</h3>
+                  <p>Every bill containing work assigned to this staff member.</p>
+                </div>
+                <strong>{staffBillDetails?.bill_count ?? selectedStaff.bill_count ?? 0} bills</strong>
+              </div>
+
+              {loadingStaffBills ? (
+                <div className="staff-bills-state">Loading bill details...</div>
+              ) : staffBillError ? (
+                <div className="staff-bills-state staff-bills-error">
+                  <span>{staffBillError}</span>
+                  <button onClick={() => loadStaffBillDetails(selectedStaff)}>Retry</button>
+                </div>
+              ) : !staffBillDetails?.bills?.length ? (
+                <div className="staff-bills-state">No bills found for this period.</div>
+              ) : (
+                <div className="staff-bill-list">
+                  {staffBillDetails.bills.map((bill) => (
+                    <div className="staff-bill-row" key={bill.bill_id}>
+                      <div className="staff-bill-main">
+                        <div className="staff-bill-identity">
+                          <strong>{bill.bill_number}</strong>
+                          <span>{formatDateTime(bill.bill_date)}</span>
+                        </div>
+                        <div className="staff-bill-customer">
+                          <span>Customer</span>
+                          <strong>{bill.customer_name}</strong>
+                        </div>
+                        <div className="staff-bill-payment">
+                          <span>{bill.payment_mode}</span>
+                        </div>
+                        <div className="staff-bill-amount">
+                          <span>Staff revenue</span>
+                          <strong>{formatCurrency(bill.staff_revenue || 0)}</strong>
+                          <small>Bill total {formatCurrency(bill.bill_total || 0)}</small>
+                        </div>
+                      </div>
+                      <div className="staff-bill-items">
+                        {(bill.items || []).map((item, index) => (
+                          <span className="staff-bill-item" key={`${bill.bill_id}-${index}`}>
+                            <b>{item.name}</b>
+                            <span>{item.quantity > 1 ? `x${item.quantity}` : item.type}</span>
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         </div>

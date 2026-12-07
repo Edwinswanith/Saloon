@@ -32,6 +32,34 @@ def _safe_int(value, default=0):
     except (TypeError, ValueError):
         return default
 
+
+def _summarize_top_services(service_items, limit=3):
+    """Rank denormalized service lines by quantity, then attributed revenue."""
+    grouped = {}
+    for item in service_items or []:
+        if not item:
+            continue
+        name = str(item.get('name') or 'Service').strip() or 'Service'
+        key = name.casefold()
+        if key not in grouped:
+            grouped[key] = {'name': name, 'count': 0, 'revenue': 0.0}
+        quantity = _safe_int(item.get('quantity'), 1)
+        grouped[key]['count'] += max(quantity, 1)
+        grouped[key]['revenue'] += _safe_float(item.get('revenue'))
+
+    ranked = sorted(
+        grouped.values(),
+        key=lambda row: (-row['count'], -row['revenue'], row['name'].casefold()),
+    )
+    return [
+        {
+            'name': row['name'],
+            'count': row['count'],
+            'revenue': round(row['revenue'], 2),
+        }
+        for row in ranked[:limit]
+    ]
+
 def get_safe_customer_info(customer_ref):
     """Safely extract customer info, handling deleted references"""
     if not customer_ref:
@@ -298,6 +326,8 @@ def get_staff_performance(current_user=None):
                 "_id": "$items.staff",
                 "total_revenue": {"$sum": "$_attributed_revenue"},
                 "total_services": {"$sum": {"$ifNull": ["$items.quantity", 1]}},
+                "bill_ids": {"$addToSet": "$_id"},
+                "customer_ids": {"$addToSet": "$customer"},
                 "service_count": {
                     "$sum": {"$cond": [
                         {"$eq": [{"$ifNull": ["$items.item_type", "service"]}, "service"]},
@@ -321,7 +351,18 @@ def get_staff_performance(current_user=None):
                         {"$eq": ["$items.item_type", "membership"]},
                         {"$ifNull": ["$items.quantity", 1]}, 0
                     ]}
-                }
+                },
+                "service_items": {
+                    "$push": {"$cond": [
+                        {"$eq": [{"$ifNull": ["$items.item_type", "service"]}, "service"]},
+                        {
+                            "name": {"$ifNull": ["$items.name", "Service"]},
+                            "quantity": {"$ifNull": ["$items.quantity", 1]},
+                            "revenue": "$_attributed_revenue",
+                        },
+                        None,
+                    ]}
+                },
             }},
             {"$lookup": {
                 "from": "staffs",
@@ -346,10 +387,13 @@ def get_staff_performance(current_user=None):
                 "staff_status": {"$ifNull": ["$staff_doc.status", None]},
                 "total_revenue": {"$round": ["$total_revenue", 2]},
                 "total_services": 1,
+                "bill_ids": 1,
+                "customer_ids": 1,
                 "service_count": 1,
                 "package_count": 1,
                 "product_count": 1,
                 "membership_count": 1,
+                "service_items": 1,
                 "commission_rate": {"$ifNull": ["$staff_doc.commission_rate", 0]}
             }},
             {"$addFields": {
@@ -358,7 +402,6 @@ def get_staff_performance(current_user=None):
                 }
             }},
             {"$sort": {"total_revenue": -1}},
-            {"$limit": 51}  # +1 in case Unassigned is in the top 50
         ]
 
         performance_results = list(Bill.objects.aggregate(pipeline))
@@ -397,38 +440,73 @@ def get_staff_performance(current_user=None):
         for r in performance_results:
             raw_id = r.get('_id')
             if raw_id is None:
+                bill_ids = {str(value) for value in r.get('bill_ids', []) if value}
+                customer_ids = {str(value) for value in r.get('customer_ids', []) if value}
                 unassigned_row = {
                     'staff_id': 'unassigned',
                     'staff_name': 'Unassigned',
                     'staff_status': None,
                     'total_revenue': r.get('total_revenue', 0),
                     'total_services': r.get('total_services', 0),
+                    'bill_count': len(bill_ids),
+                    'customer_count': len(customer_ids),
                     'service_count': r.get('service_count', 0),
                     'package_count': r.get('package_count', 0),
                     'product_count': r.get('product_count', 0),
                     'membership_count': r.get('membership_count', 0),
                     'commission_earned': 0,
                     'completed_appointments': 0,
+                    'top_services': _summarize_top_services(r.get('service_items', [])),
                 }
                 continue
 
             staff_id = r.get('staff_id', '')
+            bill_ids = {str(value) for value in r.get('bill_ids', []) if value}
+            customer_ids = {str(value) for value in r.get('customer_ids', []) if value}
             performance.append({
                 'staff_id': staff_id,
                 'staff_name': r.get('staff_name', '').strip() or 'Unknown',
                 'staff_status': r.get('staff_status'),
                 'total_revenue': r.get('total_revenue', 0),
                 'total_services': r.get('total_services', 0),
+                'bill_count': len(bill_ids),
+                'customer_count': len(customer_ids),
                 'service_count': r.get('service_count', 0),
                 'package_count': r.get('package_count', 0),
                 'product_count': r.get('product_count', 0),
                 'membership_count': r.get('membership_count', 0),
                 'commission_earned': r.get('commission_earned', 0),
-                'completed_appointments': appt_counts.get(staff_id, 0)
+                'completed_appointments': appt_counts.get(staff_id, 0),
+                'top_services': _summarize_top_services(r.get('service_items', [])),
             })
 
-        # Trim to 50 named staff and pin Unassigned at the bottom (if any).
-        performance = performance[:50]
+        # Include active staff with zero activity so the daily board is complete.
+        existing_staff_ids = {row['staff_id'] for row in performance}
+        active_staff_query = apply_branch_scope(
+            Staff.objects(status='active'), branch, current_user
+        )
+        for staff in active_staff_query:
+            staff_id = str(staff.id)
+            if staff_id in existing_staff_ids:
+                continue
+            performance.append({
+                'staff_id': staff_id,
+                'staff_name': f"{staff.first_name or ''} {staff.last_name or ''}".strip() or 'Unknown',
+                'staff_status': 'active',
+                'total_revenue': 0,
+                'total_services': 0,
+                'bill_count': 0,
+                'customer_count': 0,
+                'service_count': 0,
+                'package_count': 0,
+                'product_count': 0,
+                'membership_count': 0,
+                'commission_earned': 0,
+                'completed_appointments': 0,
+                'top_services': [],
+            })
+
+        performance.sort(key=lambda row: (-row['total_revenue'], row['staff_name'].casefold()))
         if unassigned_row and unassigned_row['total_revenue'] > 0:
             performance.append(unassigned_row)
 
@@ -438,6 +516,132 @@ def get_staff_performance(current_user=None):
         print(f"[DASHBOARD STATS] Error in get_staff_performance: {str(e)}")
         print(f"[DASHBOARD STATS] Traceback: {error_trace}")
         return jsonify({'error': str(e), 'traceback': error_trace}), 500
+
+
+@dashboard_bp.route('/staff-performance/<staff_id>/bills', methods=['GET'])
+@require_role('manager', 'owner')
+@log_performance
+def get_staff_bill_details(staff_id, current_user=None):
+    """Return the exact bills and assigned items behind one staff summary row."""
+    try:
+        if not ObjectId.is_valid(staff_id):
+            return jsonify({'error': 'Invalid staff ID'}), 400
+
+        start_date = request.args.get('start_date')
+        end_date = request.args.get('end_date')
+        if not start_date:
+            today_ist = get_ist_today()
+            start_date = (
+                datetime.strptime(today_ist, '%Y-%m-%d') - timedelta(days=30)
+            ).strftime('%Y-%m-%d')
+        if not end_date:
+            end_date = get_ist_today()
+
+        start = datetime.strptime(start_date, '%Y-%m-%d')
+        end = datetime.strptime(end_date, '%Y-%m-%d').replace(
+            hour=23, minute=59, second=59, microsecond=999999
+        )
+        branch = get_selected_branch(request, current_user)
+        staff_object_id = ObjectId(staff_id)
+
+        match_stage = {
+            'is_deleted': False,
+            'bill_date': {'$gte': start, '$lte': end},
+            'items.staff': staff_object_id,
+        }
+        apply_branch_scope_to_match(match_stage, branch, current_user)
+
+        pipeline = attributed_revenue_pipeline(match_stage) + [
+            {'$match': {'items.staff': staff_object_id}},
+            {'$group': {
+                '_id': '$_id',
+                'bill_number': {'$first': '$bill_number'},
+                'bill_date': {'$first': '$bill_date'},
+                'customer': {'$first': '$customer'},
+                'final_amount': {'$first': {'$ifNull': ['$final_amount', 0]}},
+                'payment_mode': {'$first': {'$ifNull': ['$payment_mode', 'unknown']}},
+                'staff_revenue': {'$sum': '$_attributed_revenue'},
+                'service_count': {
+                    '$sum': {'$cond': [
+                        {'$eq': [{'$ifNull': ['$items.item_type', 'service']}, 'service']},
+                        {'$ifNull': ['$items.quantity', 1]},
+                        0,
+                    ]}
+                },
+                'items': {'$push': {
+                    'name': {'$ifNull': ['$items.name', 'Item']},
+                    'type': {'$ifNull': ['$items.item_type', 'service']},
+                    'quantity': {'$ifNull': ['$items.quantity', 1]},
+                    'revenue': '$_attributed_revenue',
+                }},
+            }},
+            {'$lookup': {
+                'from': 'customers',
+                'localField': 'customer',
+                'foreignField': '_id',
+                'as': 'customer_doc',
+            }},
+            {'$unwind': {'path': '$customer_doc', 'preserveNullAndEmptyArrays': True}},
+            {'$project': {
+                '_id': 1,
+                'bill_number': 1,
+                'bill_date': 1,
+                'customer_first_name': {'$ifNull': ['$customer_doc.first_name', '']},
+                'customer_last_name': {'$ifNull': ['$customer_doc.last_name', '']},
+                'final_amount': {'$round': ['$final_amount', 2]},
+                'payment_mode': 1,
+                'staff_revenue': {'$round': ['$staff_revenue', 2]},
+                'service_count': 1,
+                'items': 1,
+            }},
+            {'$sort': {'bill_date': -1}},
+        ]
+
+        rows = list(Bill.objects.aggregate(pipeline))
+        bills = []
+        for row in rows:
+            customer_name = (
+                f"{row.get('customer_first_name', '')} "
+                f"{row.get('customer_last_name', '')}"
+            ).strip() or 'Walk-in'
+            items = []
+            for item in row.get('items', []):
+                if not item:
+                    continue
+                items.append({
+                    'name': str(item.get('name') or 'Item'),
+                    'type': str(item.get('type') or 'service'),
+                    'quantity': max(_safe_int(item.get('quantity'), 1), 1),
+                    'attributed_revenue': round(_safe_float(item.get('revenue')), 2),
+                })
+
+            bill_date = row.get('bill_date')
+            bills.append({
+                'bill_id': str(row.get('_id')),
+                'bill_number': row.get('bill_number') or 'N/A',
+                'bill_date': bill_date.isoformat() if isinstance(bill_date, datetime) else str(bill_date or ''),
+                'customer_name': customer_name,
+                'payment_mode': str(row.get('payment_mode') or 'unknown'),
+                'bill_total': round(_safe_float(row.get('final_amount')), 2),
+                'staff_revenue': round(_safe_float(row.get('staff_revenue')), 2),
+                'service_count': _safe_int(row.get('service_count')),
+                'items': items,
+            })
+
+        return jsonify({
+            'staff_id': staff_id,
+            'start_date': start_date,
+            'end_date': end_date,
+            'bill_count': len(bills),
+            'bills': bills,
+        })
+    except ValueError:
+        return jsonify({'error': 'Invalid date. Use YYYY-MM-DD.'}), 400
+    except Exception as e:
+        error_trace = traceback.format_exc()
+        print(f"[DASHBOARD STATS] Error in get_staff_bill_details: {str(e)}")
+        print(f"[DASHBOARD STATS] Traceback: {error_trace}")
+        return jsonify({'error': 'Unable to load staff bill details'}), 500
 
 
 @dashboard_bp.route('/my-week-sales', methods=['GET'])
