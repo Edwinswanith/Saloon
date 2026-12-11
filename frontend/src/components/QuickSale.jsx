@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react'
 import { createPortal } from 'react-dom'
-import { FaBars, FaBell, FaUser, FaCalendar, FaBoxes, FaTrash, FaChevronDown, FaClock, FaTimes, FaExclamationTriangle, FaClipboardList, FaTimesCircle, FaGift, FaLightbulb, FaHistory } from 'react-icons/fa'
+import { FaBars, FaBell, FaUser, FaCalendar, FaBoxes, FaTrash, FaChevronDown, FaClock, FaTimes, FaExclamationTriangle, FaClipboardList, FaTimesCircle, FaGift, FaLightbulb, FaHistory, FaSearch } from 'react-icons/fa'
 import './QuickSale.css'
 import { API_BASE_URL } from '../config'
 import { useAuth } from '../contexts/AuthContext'
@@ -275,6 +275,7 @@ const QuickSale = () => {
   const [showProductModal, setShowProductModal] = useState(false)
   const [showMembershipModal, setShowMembershipModal] = useState(false)
   const [productQuantities, setProductQuantities] = useState({}) // Map product ID to quantity
+  const [productSearch, setProductSearch] = useState('')
 
   const [services, setServices] = useState(() => {
     const currentTime = (() => {
@@ -1068,6 +1069,7 @@ const QuickSale = () => {
       initialQuantities[product.id] = 1
     })
     setProductQuantities(initialQuantities)
+    setProductSearch('')
     setShowProductModal(true)
   }
 
@@ -1076,8 +1078,15 @@ const QuickSale = () => {
       showWarning('Quantity must be greater than 0')
       return
     }
-    if (quantity > (selectedProduct.stock_quantity || 0)) {
-      showWarning(`Only ${selectedProduct.stock_quantity} units available`)
+    const alreadySelected = products
+      .filter(product => product.product_id === selectedProduct.id)
+      .reduce((total, product) => total + Number(product.quantity || 0), 0)
+    const requestedTotal = alreadySelected + quantity
+    if (requestedTotal > (selectedProduct.stock_quantity || 0)) {
+      showWarning(
+        `Only ${selectedProduct.stock_quantity} ${selectedProduct.stock_unit || 'units'} available. `
+        + `${alreadySelected} already added to this bill.`
+      )
       return
     }
     
@@ -1086,6 +1095,7 @@ const QuickSale = () => {
       id: Date.now(),
       product_id: selectedProduct.id,
       name: selectedProduct.name,
+      size: selectedProduct.size,
       price: selectedProduct.price,
       quantity: quantity,
       discount: 0,
@@ -4063,9 +4073,29 @@ const QuickSale = () => {
               </button>
             </div>
             <div className="selection-modal-body">
-              {availableProducts.length > 0 ? (
+              <div className="product-selection-search">
+                <FaSearch aria-hidden="true" />
+                <input
+                  type="search"
+                  value={productSearch}
+                  onChange={(event) => setProductSearch(event.target.value)}
+                  placeholder="Search product, size or category"
+                  aria-label="Search available products"
+                />
+              </div>
+              {availableProducts.filter(product => {
+                const query = productSearch.trim().toLowerCase()
+                if (!query) return true
+                return [product.name, product.size, product.category, product.category_name]
+                  .some(value => String(value || '').toLowerCase().includes(query))
+              }).length > 0 ? (
                 <div className="selection-grid">
-                  {availableProducts.map(product => {
+                  {availableProducts.filter(product => {
+                    const query = productSearch.trim().toLowerCase()
+                    if (!query) return true
+                    return [product.name, product.size, product.category, product.category_name]
+                      .some(value => String(value || '').toLowerCase().includes(query))
+                  }).map(product => {
                     const stock = product.stock_quantity || 0
                     const isLowStock = stock > 0 && stock <= 5
                     const isOutOfStock = stock <= 0
@@ -4080,8 +4110,9 @@ const QuickSale = () => {
                           <span className="selection-price">₹{product.price}</span>
                         </div>
                         <div className="selection-item-details">
+                          {product.size && <p>Size: {product.size}</p>}
                           <p className={`stock-info ${isOutOfStock ? 'stock-out' : isLowStock ? 'stock-low' : 'stock-ok'}`} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                            Stock: {stock} units
+                            Stock: {stock} {product.stock_unit || 'units'}
                             {isLowStock && !isOutOfStock && (
                               <>
                                 <FaExclamationTriangle size={14} /> Low Stock
@@ -4094,7 +4125,9 @@ const QuickSale = () => {
                             )}
                           </p>
                           <p>Brand: {product.brand || 'N/A'}</p>
-                          {product.category && <p>Category: {product.category}</p>}
+                          {(product.category_name || product.category) && (
+                            <p>Category: {product.category_name || product.category}</p>
+                          )}
                           <div className="quantity-selector">
                             <label>Quantity:</label>
                             <input 
@@ -4131,7 +4164,7 @@ const QuickSale = () => {
                 </div>
               ) : (
                 <div className="selection-empty">
-                  <p>No products available</p>
+                  <p>{productSearch ? 'No products match your search' : 'No products available for this branch'}</p>
                 </div>
               )}
             </div>

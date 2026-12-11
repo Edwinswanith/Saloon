@@ -42,17 +42,26 @@ def _round_stock(value):
 def _serialize_consumption_log(log):
     product = log.product if log.product else None
     unit = _stock_unit(product, getattr(log, 'unit', None))
+    bill_ref = getattr(log, '_data', {}).get('bill')
+    if hasattr(bill_ref, 'id'):
+        bill_ref = bill_ref.id
     return {
         'id': str(log.id),
         'product_id': str(product.id) if product else None,
         'product_name': product.name if product else 'Deleted Product',
+        'product_size': product.size if product else None,
         'quantity': log.quantity or 0,
+        'quantity_change': log.quantity_change,
+        'stock_before': log.stock_before,
+        'stock_after': log.stock_after,
         'unit': unit,
         'consumption_date': log.consumption_date.isoformat() if log.consumption_date else None,
         'service_name': log.service_name,
         'period_label': log.period_label,
         'reason': log.reason,
         'consumption_type': log.consumption_type,
+        'reference_type': log.reference_type,
+        'reference_id': str(bill_ref) if bill_ref else None,
         'created_by_name': log.created_by_name,
         'created_at': log.created_at.isoformat() if log.created_at else None,
         'updated_at': log.updated_at.isoformat() if getattr(log, 'updated_at', None) else None,
@@ -492,6 +501,7 @@ def get_inventory_products(current_user=None):
         return jsonify([{
             'id': str(p.id),
             'name': p.name,
+            'size': p.size,
             'category_name': p.category.name if p.category else None,
             'stock_quantity': p.stock_quantity or 0,
             'min_stock_level': p.min_stock_level or 0,
@@ -524,6 +534,7 @@ def get_low_stock_items(current_user=None):
         return jsonify([{
             'id': str(p.id),
             'name': p.name,
+            'size': p.size,
             'category_name': p.category.name if p.category else None,
             'stock_quantity': p.stock_quantity or 0,
             'min_stock_level': p.min_stock_level or 0,
@@ -638,6 +649,10 @@ def create_consumption_log(current_user=None):
             period_label=data.get('period_label') or '',
             reason=data.get('reason') or '',
             consumption_type=data.get('consumption_type') or 'manual',
+            quantity_change=-quantity,
+            stock_before=available_stock,
+            stock_after=product.stock_quantity,
+            reference_type='manual',
             created_by_name=_current_user_name(current_user)
         )
         log.save()
@@ -673,6 +688,12 @@ def update_consumption_log(id, current_user=None):
             log = query.get(id=id)
         except DoesNotExist:
             return jsonify({'error': 'Consumption record not found'}), 404
+
+        if log.consumption_type not in ('manual', 'service'):
+            return jsonify({
+                'error': 'System stock movements cannot be edited',
+                'code': 'IMMUTABLE_STOCK_MOVEMENT',
+            }), 409
 
         product_id = data.get('product_id') or (str(log.product.id) if log.product else None)
         if not product_id or not ObjectId.is_valid(product_id):

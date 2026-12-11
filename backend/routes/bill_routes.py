@@ -24,6 +24,14 @@ from utils.invoice_whatsapp import (
     try_send_paid_invoice_whatsapp,
 )
 from utils.customer_followup import mark_return_for_finalized_invoice
+from utils.inventory_stock import (
+    InventoryBranchError,
+    InventoryConflictError,
+    InventoryStockError,
+    InsufficientStockError,
+    cancel_bill_and_restore_inventory,
+    commit_checkout_inventory,
+)
 
 # Customer Signature feature — acknowledgment statement shown above the pad.
 # Bump the version string (and add the old text to ACK_STATEMENT_TEXT below)
@@ -2133,93 +2141,23 @@ def checkout_bill(id, current_user=None):
             bill.discount_approval_status = 'none'
         bill.updated_at = datetime.utcnow()
 
-        # Update product stock — batch validate + bulk atomic decrement.
-        # OLD: per product → .reload() + .save() (2 DB round-trips each, sequential).
-        # NEW: 1 query to fetch all stock + 1 bulk_write to decrement all. O(1) round-trips.
-        if not is_already_checked_out:
-            # Aggregate required quantity per product ID (handles duplicate product rows)
-            product_qty_needed = {}
-            product_item_refs = {}
-            for item in bill.items:
-                if item.item_type != 'product':
-                    continue
-                ref_id = _get_raw_ref_id(item, 'product')
-                if not ref_id:
-                    continue
-                pid = str(ref_id)
-                qty = int(item.quantity) if item.quantity else 1
-                product_qty_needed[pid] = product_qty_needed.get(pid, 0) + qty
-                product_item_refs[pid] = item
-
-            if product_qty_needed:
-                # Single query: pull current stock + branch for all products in this bill
-                current_products = {
-                    str(p.id): p
-                    for p in Product.objects(id__in=list(product_qty_needed.keys())).only(
-                        'id', 'name', 'stock_quantity', 'branch', 'stock_unit'
-                    )
-                }
-
-                # Validate all products before we touch any of them (all-or-nothing)
-                for pid, qty_needed in product_qty_needed.items():
-                    product = current_products.get(pid)
-                    if not product:
-                        return jsonify({'error': f'Product not found: {pid}'}), 400
-
-                    # Branch check (legacy items with no branch are allowed)
-                    product_branch_id = _get_raw_ref_id(product, 'branch')
-                    if bill.branch and product_branch_id and str(product_branch_id) != str(bill.branch.id):
-                        return jsonify({'error': f'Product {product.name} does not belong to this branch'}), 400
-
-                    if product.stock_quantity is not None and product.stock_quantity < qty_needed:
-                        return jsonify({
-                            'error': f'Insufficient stock for product: {product.name}. '
-                                     f'Available: {product.stock_quantity}, Required: {qty_needed}'
-                        }), 400
-
-                # All validations passed — single bulk_write decrements all stocks atomically
-                try:
-                    from pymongo import UpdateOne
-                    from mongoengine.connection import get_db
-                    operations = [
-                        UpdateOne(
-                            {'_id': ObjectId(pid)},
-                            {'$inc': {'stock_quantity': -qty},
-                             '$set': {'updated_at': datetime.utcnow()}}
-                        )
-                        for pid, qty in product_qty_needed.items()
-                    ]
-                    if operations:
-                        get_db()['products'].bulk_write(operations, ordered=False)
-                except Exception as stock_err:
-                    print(f"[CHECKOUT] Stock decrement failed: {stock_err}")
-                    return jsonify({'error': 'Failed to update product stock'}), 500
-
-                # Keep an audit trail of product stock movement caused by billing.
-                try:
-                    from datetime import date as date_type
-                    for pid, qty in product_qty_needed.items():
-                        item = product_item_refs.get(pid)
-                        product = current_products.get(pid)
-                        if not product:
-                            continue
-                        ProductConsumptionLog(
-                            product=product,
-                            branch=bill.branch,
-                            quantity=qty,
-                            unit=getattr(product, 'stock_unit', None) or 'units',
-                            consumption_date=date_type.today(),
-                            service_name='Product sale',
-                            period_label='Bill checkout',
-                            reason=f'Bill #{bill.bill_number}',
-                            consumption_type='sale',
-                            bill=bill,
-                            created_by_name=current_user.get('name') if isinstance(current_user, dict) else None
-                        ).save()
-                except Exception as log_err:
-                    print(f"[CHECKOUT] Product consumption log failed for bill {bill.id}: {log_err}")
-
-        bill.save()
+        try:
+            commit_checkout_inventory(
+                bill,
+                current_user=current_user,
+                skip_inventory=is_already_checked_out,
+            )
+        except InsufficientStockError as exc:
+            return jsonify({'error': str(exc), 'code': 'INSUFFICIENT_STOCK'}), 400
+        except InventoryBranchError as exc:
+            return jsonify({'error': str(exc), 'code': 'INVENTORY_BRANCH_MISMATCH'}), 400
+        except InventoryConflictError:
+            return jsonify({
+                'error': 'This bill inventory was already processed. Refresh and try again.',
+                'code': 'INVENTORY_CONFLICT',
+            }), 409
+        except InventoryStockError:
+            return jsonify({'error': 'Failed to update product stock safely'}), 500
 
         # Create Membership records for membership items (only for new checkouts).
         # If the customer already has an active membership, expire it — a new plan
@@ -2711,27 +2649,21 @@ def delete_bill(id):
             return guard
         data = request.get_json() or {}
 
-        bill.is_deleted = True
-        bill.deleted_at = datetime.utcnow()
-        bill.deletion_reason = data.get('deletion_reason', '')
-        bill.updated_at = datetime.utcnow()
-
-        # Restore product stock - only for products from bill's branch
-        if bill.branch:
-            for item in bill.items:
-                if item.item_type == 'product' and item.product:
-                    try:
-                        item.product.reload()
-                        # Verify product belongs to bill's branch before restoring stock
-                        if item.product.branch and str(item.product.branch.id) == str(bill.branch.id):
-                            item.product.stock_quantity += item.quantity
-                            item.product.save()
-                    except Exception as e:
-                        # Skip products that can't be restored (deleted, etc.)
-                        print(f"Warning: Could not restore stock for product {getattr(item.product, 'id', 'unknown')}: {e}")
-                        continue
-
-        bill.save()
+        try:
+            result = cancel_bill_and_restore_inventory(
+                bill,
+                data.get('deletion_reason', ''),
+                current_user=get_current_user(),
+            )
+        except InventoryBranchError as exc:
+            return jsonify({'error': str(exc), 'code': 'INVENTORY_BRANCH_MISMATCH'}), 400
+        except InventoryConflictError:
+            return jsonify({
+                'error': 'This bill cancellation was already processed. Refresh and try again.',
+                'code': 'INVENTORY_CONFLICT',
+            }), 409
+        except InventoryStockError:
+            return jsonify({'error': 'Failed to restore product stock safely'}), 500
 
         # Remove associated cash register entry when bill is deleted
         try:
@@ -2739,7 +2671,10 @@ def delete_bill(id):
         except Exception as e:
             print(f"Warning: Could not remove cash transaction for bill {getattr(bill, 'bill_number', 'unknown')}: {e}")
 
-        return jsonify({'message': 'Bill deleted successfully'})
+        return jsonify({
+            'message': 'Bill was already deleted' if result.get('already_processed') else 'Bill deleted successfully',
+            'inventory_restored': bool(result.get('restored')),
+        })
     except Bill.DoesNotExist:
         return jsonify({'error': 'Bill not found'}), 404
     except Exception as e:

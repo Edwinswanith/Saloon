@@ -185,6 +185,7 @@ class Product(Document):
         'collection': 'products',
         'indexes': [
             {'fields': ['branch', 'status']},  # Product listing by branch
+            {'fields': ['inventory_key'], 'unique': True, 'sparse': True},
         ]
     }
 
@@ -192,6 +193,8 @@ class Product(Document):
     category = ReferenceField('ProductCategory', required=True)
     price = FloatField(required=True)
     cost = FloatField()  # Cost price
+    size = StringField(max_length=30)  # Retail variant, e.g. 250 ml or 100 g
+    inventory_key = StringField(max_length=180)
     stock_quantity = FloatField(default=0)
     min_stock_level = FloatField(default=0)
     stock_unit = StringField(max_length=20, default='units')
@@ -229,6 +232,7 @@ class ProductConsumptionLog(Document):
             {'fields': ['branch', '-consumption_date']},
             {'fields': ['product', '-consumption_date']},
             {'fields': ['service_name']},
+            {'fields': ['movement_key'], 'unique': True, 'sparse': True},
         ]
     }
 
@@ -242,6 +246,11 @@ class ProductConsumptionLog(Document):
     reason = StringField(max_length=500)
     consumption_type = StringField(max_length=20, default='manual')  # manual, sale, service
     bill = ReferenceField('Bill')
+    quantity_change = FloatField()  # Signed movement: receipt/restoration +, usage/sale -
+    stock_before = FloatField()
+    stock_after = FloatField()
+    movement_key = StringField(max_length=180)
+    reference_type = StringField(max_length=30)
     created_by_name = StringField(max_length=100)
     created_at = DateTimeField(default=datetime.utcnow)
     updated_at = DateTimeField(default=datetime.utcnow)
@@ -399,6 +408,11 @@ class Bill(Document):
     pdf_file_size = IntField()  # PDF file size in bytes
     invoice = ReferenceField('Invoice')  # Reference to Invoice document
     checked_out_by = ReferenceField('Staff')  # Staff who processed checkout (customer signature feature)
+    # Durable inventory lifecycle markers make checkout and cancellation idempotent.
+    inventory_transaction_id = StringField(max_length=100)
+    inventory_deducted_at = DateTimeField()
+    inventory_restore_transaction_id = StringField(max_length=100)
+    inventory_restored_at = DateTimeField()
 
 # Customer Signature feature: set on the ORIGINAL Invoice when a manager/owner
 # voids it via an administrative correction. The original is never mutated further.

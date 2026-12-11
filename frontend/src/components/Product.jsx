@@ -36,6 +36,7 @@ const Product = () => {
   const [categoryFormData, setCategoryFormData] = useState({ name: '' })
   const [productFormData, setProductFormData] = useState({
     name: '',
+    size: '',
     price: '',
     cost: '',
     stock_quantity: '',
@@ -232,6 +233,7 @@ const Product = () => {
     setEditingProduct(product)
     setProductFormData({
       name: product.name || '',
+      size: product.size || '',
       price: product.price || '',
       cost: product.cost || '',
       stock_quantity: product.stock_quantity || '',
@@ -278,6 +280,7 @@ const Product = () => {
 
       const productData = {
         name: productFormData.name.trim(),
+        size: productFormData.size.trim(),
         price: parseFloat(productFormData.price) || 0,
         cost: parseFloat(productFormData.cost) || 0,
         stock_quantity: parseFloat(productFormData.stock_quantity) || 0,
@@ -306,6 +309,7 @@ const Product = () => {
         setShowCategoryDropdown(false)
         setProductFormData({
           name: '',
+          size: '',
           price: '',
           cost: '',
           stock_quantity: '',
@@ -403,6 +407,7 @@ const Product = () => {
       const stockIdx = headers.findIndex(h => h.includes('stock'))
       const minStockIdx = headers.findIndex(h => h.includes('min') && h.includes('stock'))
       const stockUnitIdx = headers.findIndex(h => h.includes('unit'))
+      const sizeIdx = headers.findIndex(h => h.includes('size') || h.includes('variant'))
       const skuIdx = headers.findIndex(h => h.includes('sku'))
       const descriptionIdx = headers.findIndex(h => h.includes('description'))
 
@@ -421,6 +426,7 @@ const Product = () => {
         const values = rows[i]
         const productData = {
           name: String(values[nameIdx] || '').trim(),
+          size: sizeIdx >= 0 ? String(values[sizeIdx] || '').trim() : '',
           price: parseFloat(values[priceIdx] || '0'),
           cost: costIdx >= 0 ? parseFloat(values[costIdx] || '0') : 0,
           stock_quantity: stockIdx >= 0 ? parseFloat(values[stockIdx] || '0') : 0,
@@ -566,6 +572,7 @@ const Product = () => {
                           setEditingProduct(null)
                           setProductFormData({
                             name: '',
+                            size: '',
                             price: '',
                             cost: '',
                             stock_quantity: '',
@@ -605,6 +612,7 @@ const Product = () => {
                               <div className="product-item-header">
                                 <span className="product-item-name">{product.name}</span>
                               </div>
+                              {product.size && <div className="product-item-variant">{product.size}</div>}
                               <div className="product-item-details">
                                 <span className="product-item-price">₹{parseFloat(product.price).toLocaleString('en-IN')}</span>
                                 {product.stock_quantity !== undefined && (
@@ -712,6 +720,16 @@ const Product = () => {
                 onChange={(e) => setProductFormData({ ...productFormData, name: e.target.value })}
                 placeholder="Enter product name"
                 required
+              />
+            </div>
+            <div className="form-group">
+              <label>Size / Variant</label>
+              <input
+                type="text"
+                value={productFormData.size}
+                onChange={(e) => setProductFormData({ ...productFormData, size: e.target.value })}
+                placeholder="e.g. 250 ml or 100 g"
+                maxLength="30"
               />
             </div>
             <div className="form-group">

@@ -429,6 +429,7 @@ const Inventory = () => {
                   <thead>
                     <tr>
                       <th>Product</th>
+                      <th>Size</th>
                       <th>Category</th>
                       <th>Stock</th>
                       <th>Min Stock</th>
@@ -439,13 +440,14 @@ const Inventory = () => {
                   </thead>
                   <tbody>
                     {loading ? (
-                      <tr><td colSpan="7" className="empty-row">Loading...</td></tr>
+                      <tr><td colSpan="8" className="empty-row">Loading...</td></tr>
                     ) : filteredProducts.length === 0 ? (
-                      <tr><td colSpan="7" className="empty-row">No products found</td></tr>
+                      <tr><td colSpan="8" className="empty-row">No products found</td></tr>
                     ) : (
                       filteredProducts.map(product => (
                         <tr key={product.id}>
                           <td>{product.name}</td>
+                          <td>{product.size || '-'}</td>
                           <td>{product.category_name || '-'}</td>
                           <td>{formatQuantity(product.stock_quantity, product.stock_unit)}</td>
                           <td>{formatQuantity(product.min_stock_level, product.stock_unit)}</td>
@@ -568,39 +570,49 @@ const Inventory = () => {
                     <tr>
                       <th>Date</th>
                       <th>Product</th>
-                      <th>Qty Used</th>
+                      <th>Movement</th>
+                      <th>Balance</th>
                       <th>Service</th>
                       <th>Period</th>
                       <th>Reason</th>
                       <th>Type</th>
                       <th>By</th>
+                      <th>Reference</th>
                       <th>Action</th>
                     </tr>
                   </thead>
                   <tbody>
                     {loading ? (
-                      <tr><td colSpan="9" className="empty-row">Loading...</td></tr>
+                      <tr><td colSpan="11" className="empty-row">Loading...</td></tr>
                     ) : consumptionLogs.length === 0 ? (
-                      <tr><td colSpan="9" className="empty-row">No consumption records found</td></tr>
+                      <tr><td colSpan="11" className="empty-row">No consumption records found</td></tr>
                     ) : (
                       consumptionLogs.map(log => (
                         <tr key={log.id}>
                           <td>{log.consumption_date || '-'}</td>
-                          <td>{log.product_name}</td>
-                          <td>{formatQuantity(log.quantity, log.unit)}</td>
+                          <td>{log.product_size ? `${log.product_name} (${log.product_size})` : log.product_name}</td>
+                          <td>{log.quantity_change == null
+                            ? formatQuantity(log.quantity, log.unit)
+                            : `${Number(log.quantity_change) > 0 ? '+' : ''}${formatQuantity(log.quantity_change, log.unit)}`}</td>
+                          <td>{log.stock_after == null ? '-' : formatQuantity(log.stock_after, log.unit)}</td>
                           <td>{log.service_name || '-'}</td>
                           <td>{log.period_label || '-'}</td>
                           <td>{log.reason || '-'}</td>
                           <td>{log.consumption_type}</td>
                           <td>{log.created_by_name || '-'}</td>
+                          <td>{log.reference_type === 'bill' && log.reference_id
+                            ? `Bill ${log.reference_id.slice(-6)}`
+                            : (log.reference_type || '-')}</td>
                           <td>
-                            <button
-                              className="icon-btn edit-btn"
-                              title="Edit consumption"
-                              onClick={() => handleEditConsumption(log)}
-                            >
-                              <FaEdit />
-                            </button>
+                            {['manual', 'service'].includes(log.consumption_type) ? (
+                              <button
+                                className="icon-btn edit-btn"
+                                title="Edit consumption"
+                                onClick={() => handleEditConsumption(log)}
+                              >
+                                <FaEdit />
+                              </button>
+                            ) : '-'}
                           </td>
                         </tr>
                       ))

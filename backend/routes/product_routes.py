@@ -1,11 +1,13 @@
 from flask import Blueprint, request, jsonify
-from models import Product, ProductCategory, ProductPriceHistory
+from models import Product, ProductCategory, ProductConsumptionLog, ProductPriceHistory
 from datetime import datetime
-from mongoengine.errors import DoesNotExist, ValidationError
+from mongoengine import Q
+from mongoengine.errors import DoesNotExist, NotUniqueError, ValidationError
 from bson import ObjectId
 from utils.auth import require_auth, require_role
 from utils.branch_filter import apply_branch_scope, get_selected_branch
 from utils.redis_cache import cache_response
+import uuid
 
 product_bp = Blueprint('product', __name__)
 
@@ -35,6 +37,34 @@ def _parse_stock_number(value, default=0):
 def _normalize_stock_unit(value):
     unit = str(value or 'units').strip()
     return unit[:20] if unit else 'units'
+
+
+def _normalize_variant(value):
+    return ' '.join(str(value or '').strip().lower().split())
+
+
+def _normalize_size(value):
+    size = ' '.join(str(value or '').strip().split())
+    return size[:30] if size else None
+
+
+def _inventory_key(branch, name, size):
+    return '|'.join((
+        str(branch.id),
+        _normalize_variant(name),
+        _normalize_variant(size),
+    ))
+
+
+def _find_duplicate_product(branch, name, size, exclude_id=None):
+    query = Product.objects(branch=branch, name__iexact=str(name or '').strip())
+    if exclude_id:
+        query = query.filter(id__ne=exclude_id)
+    normalized_size = _normalize_variant(size)
+    return next(
+        (product for product in query if _normalize_variant(product.size) == normalized_size),
+        None,
+    )
 
 def verify_branch_access(item, branch, item_type='item'):
     """Verify that an item belongs to the specified branch"""
@@ -213,7 +243,7 @@ def get_products(current_user=None):
         if status:
             query = query.filter(status=status)
         if search:
-            query = query.filter(name__icontains=search)
+            query = query.filter(Q(name__icontains=search) | Q(size__icontains=search))
 
         # Get pagination parameters
         page = request.args.get('page', 1, type=int)
@@ -261,6 +291,7 @@ def get_products(current_user=None):
                 'category_name': category_map.get(str(p.category.id), None) if p.category else None,
                 'price': p.price,
                 'cost': p.cost,
+                'size': p.size,
                 'stock_quantity': p.stock_quantity,
                 'min_stock_level': p.min_stock_level,
                 'stock_unit': p.stock_unit or 'units',
@@ -282,13 +313,20 @@ def get_products(current_user=None):
         return jsonify({'error': str(e)}), 500
 
 @product_bp.route('/<id>', methods=['GET'])
-def get_product(id):
+@require_auth
+def get_product(id, current_user=None):
     """Get a single product by ID"""
     try:
         if not ObjectId.is_valid(id):
             return jsonify({'error': 'Invalid product ID format'}), 400
         
         product = Product.objects.get(id=id)
+        branch = get_selected_branch(request, current_user)
+        if not branch:
+            return jsonify({'error': 'Branch is required'}), 400
+        is_valid, error_msg = verify_branch_access(product, branch, 'Product')
+        if not is_valid:
+            return jsonify({'error': error_msg}), 403
         return jsonify({
             'id': str(product.id),
             'name': product.name,
@@ -296,6 +334,7 @@ def get_product(id):
             'category_name': product.category.name if product.category else None,
             'price': product.price,
             'cost': product.cost,
+            'size': product.size,
             'stock_quantity': product.stock_quantity,
             'min_stock_level': product.min_stock_level,
             'stock_unit': product.stock_unit or 'units',
@@ -322,6 +361,16 @@ def create_product(current_user=None):
         if not branch:
             return jsonify({'error': 'Branch is required to create a product'}), 400
 
+        name = str(data.get('name') or '').strip()
+        if not name:
+            return jsonify({'error': 'Product name is required'}), 400
+        size = _normalize_size(data.get('size'))
+        if _find_duplicate_product(branch, name, size):
+            return jsonify({
+                'error': 'A product with this name and size already exists in this branch',
+                'code': 'DUPLICATE_PRODUCT_VARIANT',
+            }), 409
+
         # Get category reference
         category = None
         if data.get('category_id'):
@@ -333,10 +382,12 @@ def create_product(current_user=None):
                 return jsonify({'error': 'Category not found'}), 400
 
         product = Product(
-            name=data['name'],
+            name=name,
             category=category,
             price=data['price'],
             cost=data.get('cost', 0),
+            size=size,
+            inventory_key=_inventory_key(branch, name, size),
             stock_quantity=_parse_stock_number(data.get('stock_quantity'), 0),
             min_stock_level=_parse_stock_number(data.get('min_stock_level'), 0),
             stock_unit=_normalize_stock_unit(data.get('stock_unit')),
@@ -347,15 +398,44 @@ def create_product(current_user=None):
         )
         product.save()
 
+        if (product.stock_quantity or 0) > 0:
+            try:
+                ProductConsumptionLog(
+                    product=product,
+                    branch=branch,
+                    quantity=product.stock_quantity,
+                    unit=product.stock_unit or 'units',
+                    consumption_date=datetime.utcnow().date(),
+                    service_name='Opening stock',
+                    period_label='Product creation',
+                    reason='Opening stock recorded when product was created',
+                    consumption_type='opening',
+                    quantity_change=product.stock_quantity,
+                    stock_before=0,
+                    stock_after=product.stock_quantity,
+                    movement_key=f'product-opening:{product.id}',
+                    reference_type='product',
+                    created_by_name=_current_user_name(current_user),
+                ).save()
+            except Exception:
+                product.delete()
+                raise
+
         return jsonify({
             'id': str(product.id),
             'message': 'Product created successfully',
             'data': {
                 'id': str(product.id),
                 'name': product.name,
-                'price': product.price
+                'price': product.price,
+                'size': product.size,
             }
         }), 201
+    except NotUniqueError:
+        return jsonify({
+            'error': 'A product with this name and size already exists in this branch',
+            'code': 'DUPLICATE_PRODUCT_VARIANT',
+        }), 409
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
@@ -380,7 +460,18 @@ def update_product(id, current_user=None):
         
         data = request.get_json()
 
-        product.name = data.get('name', product.name)
+        updated_name = str(data.get('name', product.name) or '').strip()
+        updated_size = _normalize_size(data.get('size', product.size))
+        if not updated_name:
+            return jsonify({'error': 'Product name is required'}), 400
+        if _find_duplicate_product(branch, updated_name, updated_size, exclude_id=product.id):
+            return jsonify({
+                'error': 'A product with this name and size already exists in this branch',
+                'code': 'DUPLICATE_PRODUCT_VARIANT',
+            }), 409
+        product.name = updated_name
+        product.size = updated_size
+        product.inventory_key = _inventory_key(branch, updated_name, updated_size)
         
         # Update category if provided
         if 'category_id' in data:
@@ -395,6 +486,7 @@ def update_product(id, current_user=None):
                 product.category = None
         
         old_price = float(product.price or 0)
+        old_stock = float(product.stock_quantity or 0)
         new_price = float(data.get('price', product.price))
         product.price = new_price
         product.cost = data.get('cost', product.cost)
@@ -406,6 +498,31 @@ def update_product(id, current_user=None):
         product.status = data.get('status', product.status)
         product.updated_at = datetime.utcnow()
         product.save()
+
+        new_stock = float(product.stock_quantity or 0)
+        if old_stock != new_stock:
+            try:
+                ProductConsumptionLog(
+                    product=product,
+                    branch=branch,
+                    quantity=abs(new_stock - old_stock),
+                    unit=product.stock_unit or 'units',
+                    consumption_date=datetime.utcnow().date(),
+                    service_name='Stock adjustment',
+                    period_label='Product edit',
+                    reason=data.get('stock_adjustment_reason') or 'Stock adjusted from product management',
+                    consumption_type='adjustment',
+                    quantity_change=new_stock - old_stock,
+                    stock_before=old_stock,
+                    stock_after=new_stock,
+                    movement_key=f'product-adjustment:{product.id}:{uuid.uuid4().hex}',
+                    reference_type='product',
+                    created_by_name=_current_user_name(current_user),
+                ).save()
+            except Exception:
+                product.stock_quantity = old_stock
+                product.save()
+                raise
 
         if old_price != new_price:
             try:
@@ -427,6 +544,11 @@ def update_product(id, current_user=None):
         })
     except DoesNotExist:
         return jsonify({'error': 'Product not found'}), 404
+    except NotUniqueError:
+        return jsonify({
+            'error': 'A product with this name and size already exists in this branch',
+            'code': 'DUPLICATE_PRODUCT_VARIANT',
+        }), 409
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
@@ -523,6 +645,7 @@ def get_low_stock_products(current_user=None):
         return jsonify([{
             'id': str(p.id),
             'name': p.name,
+            'size': p.size,
             'category_name': p.category.name if p.category else None,
             'stock_quantity': p.stock_quantity,
             'min_stock_level': p.min_stock_level,
