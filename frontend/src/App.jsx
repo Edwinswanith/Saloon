@@ -41,6 +41,7 @@ const ReferralProgram = lazyWithRetry(() => import('./components/ReferralProgram
 const Tax = lazyWithRetry(() => import('./components/Tax'))
 const Manager = lazyWithRetry(() => import('./components/Manager'))
 const OwnerSettings = lazyWithRetry(() => import('./components/OwnerSettings'))
+const BranchStaffPasswordSettings = lazyWithRetry(() => import('./components/BranchStaffPasswordSettings'))
 const Staffs = lazyWithRetry(() => import('./components/Staffs'))
 const StaffAttendance = lazyWithRetry(() => import('./components/StaffAttendance'))
 const AssetManagement = lazyWithRetry(() => import('./components/AssetManagement'))
@@ -338,6 +339,11 @@ function AppContent() {
             {activePage === 'owner-settings' && (
               <RequireRole roles={['owner']}>
                 <OwnerSettings key="owner-settings" />
+              </RequireRole>
+            )}
+            {activePage === 'branch-staff-password' && (
+              <RequireRole roles={['owner']}>
+                <BranchStaffPasswordSettings key="branch-staff-password" />
               </RequireRole>
             )}
             {activePage === 'staffs' && (

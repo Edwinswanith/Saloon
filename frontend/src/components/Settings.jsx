@@ -5,6 +5,7 @@ import {
   FaDownload,
   FaUsers,
   FaKey,
+  FaLock,
   FaUserTie,
 } from 'react-icons/fa'
 import { useAuth } from '../contexts/AuthContext'
@@ -51,6 +52,12 @@ const Settings = ({ setActivePage }) => {
       description: 'Update your email address and password',
       icon: <FaKey />,
     })
+    settingsOptions.push({
+      id: 7,
+      title: 'Branch Staff Password',
+      description: 'Set the shared Staff login password for a selected branch',
+      icon: <FaLock />,
+    })
   }
 
   return (
@@ -83,10 +90,12 @@ const Settings = ({ setActivePage }) => {
                 } else if (option.id === 6 && setActivePage) {
                   // Staff card clicked
                   setActivePage('staffs')
+                } else if (option.id === 7 && setActivePage) {
+                  setActivePage('branch-staff-password')
                 }
                 // Add other navigation handlers here for other options
               }}
-              style={option.id === 2 || option.id === 3 || option.id === 4 || option.id === 5 || option.id === 6 ? { cursor: 'pointer' } : {}}
+              style={[2, 3, 4, 5, 6, 7].includes(option.id) ? { cursor: 'pointer' } : {}}
             >
               <div className="card-icon">{option.icon}</div>
               <h3 className="card-title">{option.title}</h3>
